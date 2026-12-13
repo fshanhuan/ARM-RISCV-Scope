@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -23,7 +24,7 @@ import scope_serial as scope
 class Device(scope.Transport):
     baud = 115200
 
-    def __init__(self):
+    def __init__(self, fw="1.13.0", rec_available=None):
         self.buffer = bytearray()
         self.commands = []
         self.n = 256
@@ -37,6 +38,20 @@ class Device(scope.Transport):
         self.timeout_trigger = False
         self.corrupt_envelope = False
         self.closed = False
+        self.fw = fw
+        self.rec_available = rec_available if rec_available is not None else (
+            instrument.fw_version(fw) >= (instrument.FW_REC_MAJOR, instrument.FW_REC_MINOR))
+        # ---- v1.15.0 触发记录状态 ----
+        self.env = 0
+        self.rec = dict(armed=0, warm=0, done=0, early=0, trig=0)
+        self.rec_polls = 0
+        self.rec_total = 0
+        self.rec_mode = "f"
+        self.early_trigger = False
+        self.frozen = None
+        self.corrupt_window = False
+        self.deepwin_calls = []
+        self.deepwin_start_seq = 0x400
 
     def text(self, text):
         self.buffer.extend((text + "\n").encode("ascii"))
@@ -47,44 +62,125 @@ class Device(scope.Transport):
                                                  flags=flags, encoding=encoding))
         self.seq += 1
 
+    def frozen_samples(self):
+        """DEEPWIN 的可预测 12 位模式（固件 fn_deepwin 已归一化，帧里就是 0..4095）。"""
+        return [(k * 7) & 0xFFF for k in range(self.rec_total)]
+
+    def stat_line(self):
+        line = (f"# STAT fs={self.fs} fclk=36324288 ns={self.n} ch=0 trg=0 lvl=2048 "
+                f"period=312 env={self.env} fmt={self.fmt}")
+        if instrument.fw_version(self.fw) >= (instrument.FW_REC_MAJOR, instrument.FW_REC_MINOR):
+            line += " rec=%d/%d/%d/%d/%d" % (self.rec["armed"], self.rec["warm"],
+                                             self.rec["done"], self.rec["early"], self.rec["trig"])
+        return line
+
+    def deep_env(self, samples):
+        codes = list(samples)
+        group = len(codes) // 1024
+        pairs = []
+        for i in range(0, len(codes), group):
+            bucket = codes[i:i + group]
+            pairs.extend((min(bucket), max(bucket)))
+        if self.corrupt_envelope:
+            pairs[0] += 1
+        self.wave(pairs[:1024], protocol.FLAG_ENV)
+        self.wave(pairs[1024:], protocol.FLAG_ENV)
+        self.text(f"# DEEP_ENV n={len(codes)} buckets=1024 groups={group}")
+
     def send(self, cmd, *args):
         self.commands.append((cmd, *args))
         if cmd == "VER":
-            self.text("# VER fw=1.13.0 bit=core_v19")
+            self.text(f"# VER fw={self.fw} bit=core_v21")
         elif cmd == "PLCHK":
             self.text("# PLCHK id=0x53434F50 ok=1")
         elif cmd == "STAT":
-            self.text(f"# STAT fs={self.fs} fclk=36324288 ns={self.n} ch=0 trg=0 lvl=2048 period=312")
+            if self.rec["armed"]:
+                self.rec_polls += 1
+                if self.rec_polls >= 2:
+                    self.rec["armed"], self.rec["warm"] = 0, 0
+                    self.rec["done"] = 1
+                    self.rec["early"] = 1 if self.early_trigger else 0
+                    self.rec["trig"] = max(0, self.rec_total - 1024)
+                    self.frozen = self.frozen_samples()
+            self.text(self.stat_line())
         elif cmd == "PRE":
             self.pre = args[0]
             for _ in range(self.pre):
                 self.wave([2030] * self.n, protocol.FLAG_PACK12)
+        elif cmd == "REC":
+            if not self.rec_available:
+                self.text("# ERR 501 not_impl (nonblocking arm needs core_v21)")
+                return True
+            n = args[0]
+            self.rec_mode = "t" if "t" in args[1:] else "f"
+            self.rec_total = (n + 1) * 1024
+            self.rec = dict(armed=1, warm=1, done=0, early=0, trig=0)
+            self.rec_polls = 0
+            self.frozen = None
+            self.text(f"# REC armed=1 pre={max(1024, n * 1024)} post=1024 "
+                      f"mode={self.rec_mode} done=0 trig=0")
+        elif cmd == "DEEPWIN":
+            if instrument.fw_version(self.fw) < (instrument.FW_REC_MAJOR, instrument.FW_REC_MINOR):
+                self.text("# ERR 501 not_impl (no DEEPWIN decode)")
+                return True
+            if self.frozen is None:
+                self.text("# ERR 500 hw_fail (no frozen record)")
+                return True
+            start, length = args[0], args[1]
+            if not (instrument.DEEPWIN_MIN <= length <= instrument.DEEPWIN_MAX
+                    and 0 <= start and start + length <= len(self.frozen)):
+                self.text("# ERR 400 bad_window")
+                return True
+            self.deepwin_calls.append((start, length))
+            self.deepwin_start_seq = self.seq
+            frames = 0
+            for offset in range(0, length, 1024):
+                chunk = list(self.frozen[start + offset:start + offset + min(1024, length - offset)])
+                if self.corrupt_window and chunk:
+                    chunk[0] = 4096  # 12 位码越界：GUI 必须报「帧口径不一致」，不许移位
+                self.wave(chunk)
+                frames += 1
+            self.text(f"# DEEPWIN start={start} len={length} n={len(self.frozen)} "
+                      f"frames={frames} first_seq={self.deepwin_start_seq}")
+        elif cmd in ("MEAS", "FFT"):
+            if cmd == "MEAS":
+                self.text("# MEAS f=1000 vpp=4095 mean=2048")
+            else:
+                self.text("# FFT f=1000 mag=1234")
         elif cmd == "CAP":
             if self.fmt == 4:
                 if self.timeout_trigger:
                     self.text("# ERR 503 deep_timeout (no done)")
                     return True
+                self.frozen = None  # 老流程的 CAP 重新采一批原始样点
                 self.samples = [i % 4051 for i in range((self.pre + 1) * 1024)]
                 for i in range(0, len(self.samples), 1024):
                     self.wave(self.samples[i:i + 1024])
                 mode = "t" if args else "f"
                 self.text(f"# DEEP n={len(self.samples)} frames={self.pre+1} trig=712 mode={mode}")
             elif self.fmt == 6:
-                group = len(self.samples) // 1024
-                pairs = []
-                for i in range(0, len(self.samples), group):
-                    bucket = self.samples[i:i + group]
-                    pairs.extend((min(bucket), max(bucket)))
-                if self.corrupt_envelope:
-                    pairs[0] += 1
-                self.wave(pairs[:1024], protocol.FLAG_ENV)
-                self.wave(pairs[1024:], protocol.FLAG_ENV)
-                self.text(f"# DEEP_ENV n={len(self.samples)} buckets=1024 groups={group}")
+                samples = self.frozen if self.frozen is not None else self.samples
+                self.deep_env(samples)
             else:
-                self.wave([2048] * self.n, protocol.FLAG_PACK12)
+                if self.env:
+                    values = [((i * 7) & 0xFFF) << 4 for i in range(self.n)]
+                    pairs = []
+                    for i in range(0, len(values), 2):
+                        block = values[i:i + 2]
+                        pairs.extend((min(block), max(block)))
+                    self.wave(pairs, protocol.FLAG_ENV)
+                else:
+                    self.wave([2048] * self.n, protocol.FLAG_PACK12)
         elif cmd == "RATE":
             self.fs = 116424 // args[0]
             self.text(f"# OK RATE {args[0]} fs={self.fs} period=312")
+        elif cmd == "STOP":
+            # 契约：只中止「已武装且未 done」的记录，已 done 的冻结记录保留。
+            if self.rec["armed"] and not self.rec["done"]:
+                self.rec["armed"], self.rec["warm"] = 0, 0
+                self.frozen = None
+            self.running = False
+            self.text("# OK STOP")
         else:
             if cmd == "NS":
                 self.n = args[0]
@@ -92,14 +188,23 @@ class Device(scope.Transport):
                 self.ch = args[0]
             elif cmd == "FMT":
                 self.fmt = args[0]
-            elif cmd in ("STOP", "PROD"):
-                self.running = cmd == "PROD"
+            elif cmd == "ENV":
+                self.env = args[0]
+            elif cmd == "PROD":
+                self.running = True
             self.text("# OK " + " ".join(map(str, (cmd, *args))))
         return True
 
     def read(self, _=0):
         if not self.buffer and self.running:
-            self.wave([2048] * self.n, protocol.FLAG_PACK12)
+            if self.env:
+                values = [((i * 7) & 0xFFF) << 4 for i in range(self.n)]
+                pairs = []
+                for i in range(0, len(values) - 1, 2):
+                    pairs.extend((min(values[i:i + 2]), max(values[i:i + 2])))
+                self.wave(pairs, protocol.FLAG_ENV)
+            else:
+                self.wave([2048] * self.n, protocol.FLAG_PACK12)
         data = bytes(self.buffer[:1531])
         del self.buffer[:1531]
         return data
@@ -121,6 +226,8 @@ class InstrumentTests(unittest.TestCase):
     def drive(self, args, scenario, board=None, transport=None):
         pg, QtCore, QtGui, QtWidgets = scope._load_qt()
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        # 清掉上一轮 GUI 留下的 QSettings（校准/包络预览），否则测试结果依赖运行顺序。
+        QtCore.QSettings("EES331", "Scope").clear()
         errors = []
         timer = QtCore.QTimer()
         flow = None
@@ -172,7 +279,7 @@ class InstrumentTests(unittest.TestCase):
             def scenario(win):
                 while not win.board_ready:
                     yield
-                self.assertEqual([c[0] for c in board.commands], ["VER", "PLCHK", "STAT"])
+                self.assertEqual([c[0] for c in board.commands], ["VER", "PLCHK", "STAT", "ENV"])
                 win.run_button.click()
                 while win.workflow or win.frame is None:
                     yield
@@ -238,8 +345,18 @@ class InstrumentTests(unittest.TestCase):
 
     def test_simulated_controls(self):
         def scenario(win):
+            # P1：包络预览默认开（QSettings 默认 true），第一帧就是包络帧。
+            self.assertTrue(win.env_preview.isChecked())
             while win.frame is None:
                 yield
+            self.assertTrue(win.frame["is_env"])
+            self.assertIn("包络预览", win.notice.text())
+            for name in ("平均值", "RMS", "频率"):
+                self.assertEqual(win.readings[name].text(), "—")
+            win.env_preview.setChecked(False)
+            while win.frame is None or win.frame["is_env"]:
+                yield
+            self.assertEqual(win.readings["平均值"].text() != "—", True)
             win.run_button.click()
             held = win.frame
             yield
@@ -258,12 +375,258 @@ class InstrumentTests(unittest.TestCase):
             win.deep_trigger_button.click()
             while win.record is None:
                 yield
-            self.assertEqual(len(win.record.samples), 131072)
-            self.assertEqual(win.record.trigger_index, 130048)
-            self.assertEqual(len(win.record.minimum), 1024)
-            self.assertEqual(win.record.envelope_source, "模拟数据")
+            record = win.record
+            self.assertEqual(record.n, 131072)
+            self.assertEqual(len(record.full), 131072)
+            self.assertEqual(record.trigger_index, 130048)
+            self.assertEqual(len(record.minimum), 1024)
+            self.assertEqual(record.envelope_source, "模拟数据")
+            # 包络预览记录：整段只有 1,024 桶；样点按 DEEPWIN 窗口取回。
+            self.assertEqual(record.samples, [])
+            self.assertIn("桶级", win.layer_label.text())
+            end = time.monotonic() + 5
+            while not record.windows and time.monotonic() < end:
+                yield
+            self.assertTrue(record.windows)
+            self.assertIn("样点级", win.layer_label.text())
+            self.assertGreater(len(win.detail_curve.xData), 0)
 
         self.drive(scope.parse_args(["--sim"]), scenario)
+
+    def test_env_preview_board(self):
+        board = Device(fw="1.15.0")
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertFalse(win.record_legacy)
+            self.assertTrue(win.env_preview.isChecked())
+            # 连接后按「默认开」补发 ENV 1（固件上电默认 ENV 0）。
+            self.assertIn(("ENV", 1), board.commands)
+            win.run_button.click()
+            while win.workflow:
+                yield
+            self.assertIn(("ENV", 1), board.commands)
+            end = time.monotonic() + 5
+            while (win.frame is None or not win.frame.get("is_env")) and time.monotonic() < end:
+                yield
+            self.assertTrue(win.frame["is_env"])
+            for name in ("平均值", "RMS", "频率"):
+                self.assertEqual(win.readings[name].text(), "—")
+            self.assertIn("包络预览", win.notice.text())
+            self.assertIn("包络预览", win.live_summary.text())
+            # 关预览：必须发 ENV 0，随后恢复普通采样帧。
+            checkpoint = len(board.commands)
+            win.env_preview.setChecked(False)
+            while win.workflow:
+                yield
+            self.assertIn(("ENV", 0), board.commands[checkpoint:])
+            end = time.monotonic() + 5
+            while (win.frame is None or win.frame.get("is_env")) and time.monotonic() < end:
+                yield
+            self.assertFalse(win.frame["is_env"])
+            # 重新打开，切板端测量前必须自动发 ENV 0。
+            win.env_preview.setChecked(True)
+            while win.workflow:
+                yield
+            checkpoint = len(board.commands)
+            win.board_measurement("MEAS")
+            while win.workflow:
+                yield
+            sent = [c for c in board.commands[checkpoint:] if c[0] == "ENV"]
+            self.assertIn(("ENV", 0), sent)
+            self.assertIn(("ENV", 1), sent)
+            # sync_settings 用 STAT 的 env= 回填勾选。
+            board.env = 0
+            win.command_text.setText("STAT")
+            win.manual_command()
+            end = time.monotonic() + 5
+            while win.env_preview.isChecked() and time.monotonic() < end:
+                yield
+            self.assertFalse(win.env_preview.isChecked())
+
+        self.drive(scope.parse_args([]), scenario, board)
+        self.assertTrue(board.closed)
+
+    def test_trigger_record_new_flow(self):
+        board = Device(fw="1.15.0")
+        with tempfile.TemporaryDirectory() as temp:
+            def scenario(win):
+                while not win.board_ready:
+                    yield
+                win.run_button.click()
+                while win.workflow:
+                    yield
+                win.pages.setCurrentIndex(1)
+                win.depth.setCurrentIndex(win.depth.findData(3072))
+                checkpoint = len(board.commands)
+                win.deep_trigger_button.click()
+                # 非阻塞武装：先看到「已武装」，界面不阻塞（期间仍收预览帧）。
+                end = time.monotonic() + 5
+                while not win.record_armed and time.monotonic() < end:
+                    yield
+                self.assertTrue(win.record_armed)
+                while win.record is None and time.monotonic() < end:
+                    yield
+                record = win.record
+                self.assertIsNotNone(record)
+                self.assertEqual(record.n, 3072)
+                self.assertFalse(record.samples)
+                self.assertEqual(len(record.minimum), 1024)
+                self.assertEqual(record.trigger_index, 2048)
+                self.assertEqual(record.envelope_source, "RISC-V")
+                commands = board.commands[checkpoint:]
+                types = [c[0] for c in commands]
+                rec_cmd = next(c for c in commands if c[0] == "REC")
+                self.assertEqual(rec_cmd[1], 2)
+                self.assertIn("t", rec_cmd[1:])
+                self.assertGreaterEqual(types.count("STAT"), 2)
+                # 契约：done 后先 STOP 再 FMT 6 + CAP 包络，避免帧交错。
+                fmt6 = types.index("FMT", types.index("REC"))
+                while commands[fmt6] != ("FMT", 6):
+                    fmt6 = types.index("FMT", fmt6 + 1)
+                self.assertTrue(any(c == ("STOP",) for c in commands[:fmt6]))
+                self.assertIn(("CAP",), commands[fmt6:])
+                self.assertTrue(record.trigger_index is not None)
+                # DEEPWIN：选区变化后取回样点级窗口，且与假板可预测模式逐点一致。
+                win.region.setRegion((-64 / record.fs, 256 / record.fs))
+                end = time.monotonic() + 8
+                while not record.windows and time.monotonic() < end:
+                    yield
+                self.assertTrue(record.windows)
+                self.assertTrue(board.deepwin_calls)
+                start, length = board.deepwin_calls[-1]
+                self.assertEqual(record.windows[(start, length)].samples,
+                                 board.frozen[start:start + length])
+                self.assertIn("样点级", win.layer_label.text())
+                self.assertGreater(len(win.detail_curve.xData), 0)
+                self.assertGreater(len(win.detail_band_min.xData), 0)
+                # 导出当前视口。
+                while win.workflow:
+                    yield
+                with patch.object(win, "output_folder", return_value=Path(temp)):
+                    win.export_view_button.click()
+                self.assertTrue((Path(temp) / "view.csv").is_file())
+                self.assertTrue((Path(temp) / "view.json").is_file())
+                # early=1 时警告并提示可重新武装。
+                board.early_trigger = True
+                previous = record
+                win.deep_trigger_button.click()
+                end = time.monotonic() + 8
+                while (win.record is previous or win.workflow) and time.monotonic() < end:
+                    yield
+                self.assertIsNot(win.record, previous)
+                self.assertTrue(win.record.early)
+                self.assertIn("早于预热完成", win.record_info.text())
+
+                # 连续触发记录：完成后自动重新武装。
+                board.early_trigger = False
+                win.deep_continuous.setChecked(True)
+                before = win.record_arm_count
+                win.deep_trigger_button.click()
+                end = time.monotonic() + 8
+                while win.record_arm_count < before + 2 and time.monotonic() < end:
+                    yield
+                win.deep_continuous.setChecked(False)
+                self.assertGreaterEqual(win.record_arm_count, before + 2)
+
+            self.drive(scope.parse_args([]), scenario, board)
+
+    def test_record_cancel_and_bad_window(self):
+        board = Device(fw="1.15.0")
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            win.run_button.click()
+            while win.workflow:
+                yield
+            win.pages.setCurrentIndex(1)
+            win.depth.setCurrentIndex(win.depth.findData(3072))
+
+            # ---- 取消武装：发 STOP、回空闲、不取包络、已冻结记录保留 -------
+            checkpoint = len(board.commands)
+            win.deep_trigger_button.click()
+            end = time.monotonic() + 5
+            while not win.record_armed and time.monotonic() < end:
+                yield
+            self.assertTrue(win.record_armed)
+            self.assertTrue(win.cancel_button.isEnabled())
+            win.cancel_button.click()
+            while win.workflow:
+                yield
+            self.assertFalse(win.record_armed)
+            self.assertIn("已取消武装", win.notice.text())
+            sent = [c[0] for c in board.commands[checkpoint:]]
+            self.assertIn("STOP", sent)
+            self.assertNotIn("CAP", sent)         # 取消不取包络
+            self.assertNotIn(("FMT", 6), board.commands[checkpoint:])
+            self.assertIsNone(board.frozen)       # STOP 中止了未 done 的武装
+            self.assertIsNone(win.record)
+
+            # 取消后再触发仍可正常完成。
+            win.deep_trigger_button.click()
+            end = time.monotonic() + 8
+            while win.record is None and time.monotonic() < end:
+                yield
+            self.assertIsNotNone(win.record)
+            record = win.record
+            self.assertEqual(record.n, 3072)
+            self.assertEqual(len(record.minimum), 1024)
+            while win.workflow:
+                yield
+
+            # ---- 窗口帧给非法码值：严格报「帧口径不一致」，不移位/不缓存 ----
+            board.corrupt_window = True
+            win.region.setRegion((512 / record.fs, 768 / record.fs))
+            end = time.monotonic() + 8
+            while "口径不一致" not in win.notice.text() and time.monotonic() < end:
+                yield
+            self.assertIn("口径不一致", win.notice.text())
+            first, last = win.view_indices()
+            self.assertIsNone(record.window_for(first, last))
+            board.corrupt_window = False
+
+        self.drive(scope.parse_args([]), scenario, board)
+
+    def test_record_fallback_paths(self):
+        # 分支 1：VER 报 fw=1.13 -> 连接时就判定为老流程。
+        old_board = Device(fw="1.13.0")
+
+        def old_scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertTrue(win.record_legacy)
+            self.assertIn("老 PRE+CAP", win.notice.text())
+            win.pages.setCurrentIndex(1)
+            win.deep_trigger_button.click()
+            while win.workflow:
+                yield
+            self.assertEqual(win.record.samples, old_board.samples)
+            self.assertTrue(any(c[0] == "PRE" for c in old_board.commands))
+            self.assertFalse(any(c[0] == "REC" for c in old_board.commands))
+
+        self.drive(scope.parse_args([]), old_scenario, old_board)
+
+        # 分支 2：VER 是 1.15 但 REC 回 501（老位流无 DEEP_FEED）-> 自动回退。
+        board = Device(fw="1.15.0", rec_available=False)
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertFalse(win.record_legacy)
+            win.pages.setCurrentIndex(1)
+            win.deep_trigger_button.click()
+            while win.workflow:
+                yield
+            self.assertTrue(win.record_legacy)
+            self.assertIn("老 PRE+CAP", win.notice.text())
+            self.assertTrue(any(c[0] == "REC" for c in board.commands))
+            self.assertEqual(win.record.samples, board.samples)
+            self.assertEqual(win.record.trigger_index, 2048)
+
+        self.drive(scope.parse_args([]), scenario, board)
+
 
     def test_auto_boot_paths(self):
         class MailboxDevice(scope.MailboxTransport):
@@ -297,7 +660,7 @@ class InstrumentTests(unittest.TestCase):
                     else:
                         while not win.board_ready:
                             yield
-                        self.assertEqual([c[0] for c in board.commands], ["VER", "PLCHK", "STAT"])
+                        self.assertEqual([c[0] for c in board.commands], ["VER", "PLCHK", "STAT", "ENV"])
                         self.assertEqual(mailbox._addr[0], 0x1000 if state else 0x2000)
 
                 with patch.object(boot, "pl_configured", return_value=state,

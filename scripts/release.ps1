@@ -515,8 +515,9 @@ $purposeMap = @{
     'core_v16'  = 'v1.7.0：IROM 固化常驻分派器（1280 字，与 `RVLOAD dispatch` 逐字相同）⇒ 软核上电即跑；`RTL_CAPS` 核心号 16（`0x0000_101B`）'
     'core_v17'  = 'v1.11.0：T3 存储收缩（IROM 16384→8192、DRAM 32768→8192，BRAM 114.5→82.5 = **−32.0 块**；IROM 仍容得下 RVZ staging 4096..4127 与 CRC 表）；`RTL_CAPS` 核心号 16→17（`0x0000_111B`）'
     'core_v18'  = 'v1.12.0：IROM 8192→2048（设备固件一律不编 W7 RVZ 任务 ⇒ 不再写 IROM staging）+ T5 产品固件裁掉 BODE/FEATX/RVLOAD（404；`AWG`/`DAC` 保留作 D 段激励）；`RTL_CAPS` 核心号 17→18（`0x0000_121B`）'
-    'core_v20'  = 'v1.14.0：B 档 —— 删掉 ARM→DRAM 的 AXI 死路径（`AXIL_EN` 1→0 + BD 摘 `SEG_DRAM`）；`RTL_CAPS` 核心号 19→20（`0x0000_141B`），低 5 位能力位不变 —— 当前板上这颗'
-    'core_v19'  = 'v1.13.0：M.3 —— 常驻分派器加 **task 3（FEATX 十项特征）**，`FEATX` 不再需要内置镜像（改读 rv_zip tap 帧，RTL 只改核心号）；M.7 —— `PLCLK RT` 板上往返延迟实测；PC 端 Windows 安装包；`RTL_CAPS` 核心号 18→19（`0x0000_131B`）—— 当前板上这颗'
+    'core_v20'  = 'v1.14.0：B 档 —— 删掉 ARM→DRAM 的 AXI 死路径（`AXIL_EN` 1→0 + BD 摘 `SEG_DRAM`）；`RTL_CAPS` 核心号 19→20（`0x0000_141B`），低 5 位能力位不变'
+    'core_v21'  = 'v1.15.0：DEEP_FEED —— 深存储写使能与 FIFO full/块门控解耦（`RTL_CAPS.bit2`），记录速率不再受 ARM 排空限制；`RTL_CAPS` 核心号 20→21（`0x0000_151F`）—— 当前板上这颗'
+    'core_v19'  = 'v1.13.0：M.3 —— 常驻分派器加 **task 3（FEATX 十项特征）**，`FEATX` 不再需要内置镜像（改读 rv_zip tap 帧，RTL 只改核心号）；M.7 —— `PLCLK RT` 板上往返延迟实测；PC 端 Windows 安装包；`RTL_CAPS` 核心号 18→19（`0x0000_131B`）'
 }
 $evidenceMap = @{
     'core_e5'   = '上板记录 §10–§14'
@@ -533,6 +534,7 @@ $evidenceMap = @{
     'core_v18'  = '上板记录 §35'
     'core_v19'  = '上板记录 §36'
     'core_v20'  = '上板记录 §37'
+    'core_v21'  = '上板记录 §39'
 }
 
 if ($PrintRow) {

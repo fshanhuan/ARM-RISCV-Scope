@@ -122,6 +122,29 @@
  *   ── `BLK_EN=0`（默认）把 `blk` 换成常数 0 ⇒ 不接这根线老 TB
  *      （tb_acq_engine / tb_trig_gate）行为完全不变，也不会被悬空的 z 污染。
  *
+ * ★★ core_v21（2026-12-14）：**深存储写使能解耦**（`deep_wr/deep_wdata` 两根新输出）
+ *   —— 修的是"FIFO 满 / 块门控期间深存储被迫跟着停"。
+ *   ── 病根：core_v20 之前 `deep_mem.wr_en` 接的是 `fifo_wr`（= `do_wr`），而 `do_wr`
+ *      含 `!full` 与 `blk_ok` ⇒ FIFO 满（没人弹）或块收满时深存储一起停写，
+ *      要录满 131072 点必须全程排空 FIFO（docs/寄存器表_v1.md §12.4 的旧前提）。
+ *   ── 改法：在采样器里再引出一路**只给深存储用**的写使能，判决与 FIFO 那一路
+ *      **同源但解耦**：
+ *          deep_wr = run && 抽取相位命中 && (!trig_en || trig_fired || trig_open)
+ *      它**不看** `full`、**不看**块门控 `blk/blk_stop`；`deep_wdata` 与
+ *      `fifo_wdata` 同源（同一拍 `rx`，12 位左对齐 16 位）。FIFO 那一路
+ *      （do_wr / wr_ovf / 指针 / level / 帧 / ovf）**一个字都没动** ⇒ 老 TB 逐拍不变。
+ *   ── 为什么要一根**独立的抽取相位** `deep_ph`（不复用 `rate_ph`）：`rate_ph` 的
+ *      推进条件含 `blk_ok`，块停写时它被冻结（这是 FIFO 的旧语义，不能改）；
+ *      若 deep_wr 直接复用 `dec_sel`，RATE_DIV>1 时块门控期间深写会被"冻结的
+ *      相位"一起卡住，正好违背本项要求。`deep_ph` 只在"深写候选拍"推进
+ *      （`cap_now && acq_run && trig_ok`），与 FIFO 相位在闸门全开时逐拍一致，
+ *      只在块门控/FIFO 满这类"FIFO 不走、深存储照走"的拍上分道。
+ *   ── `deep_wr` 仍受触发闸门约束（`!trig_en || fired || trig_open`）：
+ *      `trig_en=1 / trig_open=0` 时触发前**零深写**（预触发历史靠 trig_open 放行），
+ *      与 FIFO 那一路的触发语义一致；fired 之后两路一起恢复。
+ *   ── 兼容：两根新输出**只引出、不反馈**任何既有逻辑 ⇒ 不接它们的 13 套老 TB
+ *      逐拍行为不变；板级 `board_top_ps_rec` 显式接 `deep_mem.wr_en/wr_data`。
+ *
  * ★ 2026-11-30 v3.0 配置写通道（`CFG_EN=1` 时启用；板级 board_top_ps_rec 传 1）
  *   —— 为什么必须走 DRP 写：BD 里的 `xadc_wiz:3.3` 的 `CONFIG.SEQUENCER_MODE`
  *   是**禁用参数**（`[IP_Flow 19-3374] ... ignored`），它永远在 single-channel
@@ -281,7 +304,16 @@ module xadc_sampler #(
     input  wire         blk,            // idx38.bit3：1 = 只填一块 frame_ns 就停写
     output logic        frame_stb,      // 每收满 NS 个入队样本打一拍（块模式下 = 块完成）
     output logic [15:0] frame_cnt,      // 已完成的帧数（16 位回绕）
-    output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
+    output logic [10:0] frame_pos,      // 当前帧已收样本数（0..NS-1）
+
+    /* ---- ★ core_v21（2026-12-14）：深存储专用写使能/数据（DEEP_FEED）----
+     * 只给 board/deep_mem.sv 用，与 FIFO 写入那一路**同源但解耦**：
+     *   deep_wr = run && 抽取相位命中 && (!trig_en || trig_fired || trig_open)
+     * 判决式里**不含** FIFO `full`、**不含**块门控 `blk/blk_stop`；数据 = 同一拍 `rx`。
+     * 为什么单开这两根而不复用 fifo_wr/fifo_wdata：见文件头「core_v21 深存储写使能解耦」。
+     * ★ 只引出、不反馈任何既有逻辑 ⇒ 不接它们的 13 套老 TB 逐拍行为不变。 */
+    output logic        deep_wr,
+    output logic [15:0] deep_wdata
 );
 
     /* ★ W3：原来的 `localparam int PERIOD = CLK_HZ/POLL_HZ` **已删除**，
@@ -598,6 +630,37 @@ module xadc_sampler #(
      *   FIFO 自己的 wp/rp/cnt/mem 与上面那套逻辑一个字都没动。 */
     assign fifo_wr    = do_wr;
     assign fifo_wdata = rx;
+
+    /* ------------------------------------------------------------------------
+     * ★★ core_v21（2026-12-14）：深存储专用写使能（DEEP_FEED）—— 与 FIFO 解耦
+     * ------------------------------------------------------------------------
+     * 判决式（**照本项规格钉死，别往里加 `!full` / `blk_ok`**）：
+     *   deep_wr = acq_run && 抽取相位命中 && (!trig_en || trig_fired || trig_open)
+     * 数据 `deep_wdata` 与 `fifo_wdata` 同源：同一拍的 `rx`（12 位左对齐 16 位）。
+     *
+     * ★ 为什么单开一根抽取相位 `deep_ph`（不直接用 `dec_sel`）：`rate_ph` 的推进
+     *   条件带 `blk_ok`，块收满（`blk_stop=1`）时会被冻结 —— 那是 FIFO 的旧语义，
+     *   不能改（改了 tb_trig_gate/tb_recorder 的逐拍行为就变了）。若深写复用被冻结
+     *   的 `dec_sel`，RATE_DIV>1 时块门控期间深写就跟着停了，正好违背本项要求。
+     *   `deep_ph` 只在"深写候选拍"（`cap_now && acq_run && trig_ok`）推进，
+     *   闸门全开（`blk_ok=1`）时与 `rate_ph` 逐拍一致；只在"FIFO 停、深存储照写"
+     *   的拍上分道 —— 这正是解耦要的。
+     * ★ 触发闸门复用同一个 `trig_ok`（含 TRIG_GATE/ACQ_EN 参数挡板）：
+     *   `trig_en=1 / trig_open=0` ⇒ 触发前零深写；`fired` 之后两路一起恢复。
+     * --------------------------------------------------------------------- */
+    logic [8:0] deep_ph;
+    wire        deep_hit = !ACQ_EN || (deep_ph == 9'd0);
+
+    always_ff @(posedge clk) begin
+        if (rst || acq_rst) begin
+            deep_ph <= 9'd0;
+        end else if (cap_now && acq_run && trig_ok) begin
+            deep_ph <= deep_hit ? (rate_n - 9'd1) : (deep_ph - 9'd1);
+        end
+    end
+
+    assign deep_wr    = cap_now && deep_hit && acq_run && trig_ok;
+    assign deep_wdata = rx;
 
     /* W7 的 tap 抽在**顶层**做（`adc_rd_en && level != 0` 与 `adc_rd_data`，
      * 见 board/board_top_ps_rec.sv §2c），所以这里不需要额外端口：

@@ -87,15 +87,20 @@ BIT_TAG = os.environ.get("BIT_TAG") or "core_w5ai"
 XDC_VER = os.environ.get("XDC_VER") or "v1"
 VER_LINE = "# VER fw=%s bit=%s xdc=%s" % (FW_VER, BIT_TAG, XDC_VER)
 
-# SPEC §3 / docs/协议_v1.md §2.4：19 条正式命令（顺序 = 固件 `CMDS[]` 顺序，`HELP` 逐条打一行）
+# SPEC §3 / docs/协议_v1.md §2.4：23 条正式命令（顺序 = 固件 `CMDS[]` 顺序，`HELP` 逐条打一行）
 # + 3 个别名（`ALIASES[]`，不占正式命令的名额）。PLCHK/PLCLK 都是 2026-11-29 新增；
 # `PLCLK` 已裁定为**第 16 条正式命令**（只读 PS 私有 SLCR，不碰 MMIO/AXI）。
 # v2.1（2026-11-29）：16 → 19 = v1 的 16 条 + MEAS + FFT + BODE（RVLOAD/FEATX 仍未做）。
+# v1.15.0（2026-12-14）：19 → 23 = 上一版 21 条（v2.3 起） + REC + DEEPWIN。
+#   ★ 顺序**必须**与固件 `CMDS[]` 逐条一致：`REC` 插在 `PRE` 之后（第 16 条），
+#     `DEEPWIN` 紧跟 `REC`（第 17 条），其余 21 条原有顺序一个都没动
+#     （sw/ps/scope_v1.c 的 CMDS[]：HELP..PRE,REC,DEEPWIN,PROD,DAC,AWG,BODE,RVLOAD,FEATX，
+#       同处的 host-test 钉的是 `ARRAY_LEN(CMDS) == 23U`）。
 CMD_NAMES = ("HELP", "VER", "STAT", "PLCHK", "PLCLK", "RATE", "NS", "ENV", "CH",
-             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "PROD", "DAC", "AWG", "BODE",
-             "RVLOAD", "FEATX")
+             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "REC", "DEEPWIN",
+             "PROD", "DAC", "AWG", "BODE", "RVLOAD", "FEATX")
 ALIAS_NAMES = (("STOP", "PROD"), ("EDGE", "TRG"), ("FMT", "ENV"))
-CMD_COUNT = len(CMD_NAMES)    # == 21（v2.3：docs/协议_v1.md §2.4；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
+CMD_COUNT = len(CMD_NAMES)    # == 23（v1.15.0：docs/协议_v1.md §2.4；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
 
 PASS, SKIP, FAIL = "PASS", "SKIP", "FAIL"
 
@@ -2557,19 +2562,27 @@ def selftest():
           all(len(s.checks) <= s.archive_total for s in SUITES))
     check("8 条复位动作齐全", len(reset_state.RESET_COMMANDS) == 8)
 
-    # --- 7.2b HELP 与命令表条数：19 条正式命令 + 3 个别名 ---------------
-    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 19U、
+    # --- 7.2b HELP 与命令表条数：23 条正式命令 + 3 个别名 ---------------
+    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 23U、
     # 输出里有 `# HELP PLCHK ` / `# HELP PLCLK ` / `alias of PROD`），两边口径必须同值。
     # v2.1：16 → 19（加 MEAS/FFT/BODE，见 docs/协议_v1.md §2.4），只动这个计数，判据逻辑不变。
+    # v1.15.0：19 → 23（加 REC/DEEPWIN，插在 PRE 之后；固件 CMDS[] 同序）。
     help_reply = FakeTransport().send("HELP")
     help_lines = help_reply.splitlines()
     cmd_lines = [ln for ln in help_lines if ln.startswith("# HELP ") and "(alias of" not in ln]
     alias_lines = [ln for ln in help_lines if "(alias of" in ln]
-    check("HELP 列出 19 条正式命令（= 固件 ARRAY_LEN(CMDS) == 19）",
-          len(cmd_lines) == CMD_COUNT == 21, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
+    check("HELP 列出 23 条正式命令（= 固件 ARRAY_LEN(CMDS) == 23）",
+          len(cmd_lines) == CMD_COUNT == 23, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
+    # ★ 顺序也要对（v1.15.0）：HELP 逐行打的是 CMDS[] 顺序，REC 必须紧跟 PRE、
+    #   DEEPWIN 必须紧跟 REC；只数条数的话"把两条追加到末尾"也能过，那是错的。
+    check("HELP 命令顺序与 CMDS[] 一致（REC 紧跟在 PRE 之后、DEEPWIN 紧跟 REC）",
+          [ln.split()[2] for ln in cmd_lines] == list(CMD_NAMES)
+          and CMD_NAMES.index("REC") == CMD_NAMES.index("PRE") + 1
+          and CMD_NAMES.index("DEEPWIN") == CMD_NAMES.index("REC") + 1,
+          "HELP 顺序: %s" % [ln.split()[2] for ln in cmd_lines])
     check("HELP 输出里有 '# HELP PLCHK ' 与 '# HELP PLCLK ' 两行（PLCLK 是第 16 条正式命令）",
           "# HELP PLCHK " in help_reply and "# HELP PLCLK " in help_reply)
-    check("HELP 另有 3 行别名，不占 16 条的名额",
+    check("HELP 另有 3 行别名，不占 23 条正式命令的名额",
           len(alias_lines) == len(ALIAS_NAMES) == 3
           and all("alias of" in ln for ln in alias_lines), "实际 %d 行" % len(alias_lines))
     plclk = FakeTransport().send("PLCLK")

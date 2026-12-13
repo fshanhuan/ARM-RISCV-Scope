@@ -12,10 +12,10 @@ import scope_serial as scope
 
 
 APP_NAME = "EES331 示波器"
-# 与固件 `# VER fw=` 的 major.minor 同步：v1.13.0 固件即 fw=1.13.0。
+# 与固件 `# VER fw=` 的 major.minor 同步：v1.15.0 固件即 fw=1.15.0。
 # 安装包文件名（scripts\build_scope_installer.ps1 -> EES331-Scope-Setup-<APP_VERSION>-x64.exe）
 # 和 app.setApplicationVersion() 都从这里读，别在别处再写一份版本串。
-APP_VERSION = "1.14.1"
+APP_VERSION = "1.15.0"
 ICON = Path(__file__).with_name("windows") / "ees331.ico"
 
 

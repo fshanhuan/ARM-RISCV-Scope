@@ -4,7 +4,15 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 ## Windows 安装版
 
-双击 `dist/EES331-Scope-Setup-1.14.1-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+双击 `dist/EES331-Scope-Setup-1.15.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+
+v1.15.0 新增：示波器页「包络预览（ENV 1）」默认开（约 22 fps，包络帧下平均值/RMS/频率显示「—」，
+切频谱/测量前自动发 ENV 0）；深记录页「触发记录」走固件 `REC <n> [t] [w]` 非阻塞武装 →
+每 200 ms 轮询 `STAT` 的 `rec=` → done 后先 `STOP` 再取 `FMT 6 + CAP` 包络 → 视口防抖 100 ms 用
+`DEEPWIN <start> <len>` 取回样点级窗口（底层包络带 + 上层折线双层渲染；窗口帧严格按 0..4095
+12 位码校验，越界报「帧口径不一致」）；另有「连续触发记录」、「取消武装」、「导出当前视口」、
+「导出原始记录（慢，约 23 s）」。老固件（fw<1.15 或 REC 回 404/501）自动回退
+到原有 PRE+CAP 流程并提示。命令登记表新增 `REC` / `DEEPWIN`，`STAT` 追加 `rec=<armed>/<warm>/<done>/<early>/<trig>`。
 
 重新构建需要 Windows x64、Python 3.12 x64 和 Inno Setup 6.7。使用 PowerShell 7 在仓库根目录运行以下命令。若编译器位于自定义目录，可用 `-InnoCompiler` 提供 `ISCC.exe` 路径。
 

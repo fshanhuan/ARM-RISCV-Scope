@@ -2,13 +2,14 @@
 
 SPDX-License-Identifier: MIT
 
-三件工具 + 一份判据表：
+四个工具 + 一份判据表：
 
 | 文件 | 干什么 | 需要板子？ |
 |---|---|---|
 | `accept.py` | 9 套回归 + 22 项内联判据，每套之前自动跑 8 条状态复位 | 否（`--transport fake` 离线跑）/ 是（上板结论） |
 | `reset_state.py` | 8 条状态复位（`STOP / PROD 0 / DDS OFF / DACW 0 / AWG OFF / LVL 2048 / TRG 0 / EDGE R`） | 否（`--dry`） |
 | `chk_timing.py` | 解析 `reports/timing_*.rpt`：WNS / WHS / 失败端点数 / 最差 hold 路径；`[Synth 8-7186]` 红线 | 否 |
+| `verify_rec_deepwin.py` | v1.15.0 的 `REC` / `DEEPWIN` / `STAT rec=` 判据（H.1 只录不发 / H.2 按窗回读 == 记录 / H.3 字段自洽）；`--selftest` 用合成字节流自证解析 | 否（`--selftest`）/ 是（判真 `.bin` 抓包） |
 | `README.md` | 本文件 | — |
 
 ## 0. 判据从哪来（不许自己发明）
@@ -42,6 +43,10 @@ cd D:\work\ees331_scope2
 # ③ 只看/验证复位（不发一个字节 / 自检逻辑）
 & $py diag\reset_state.py --dry
 & $py diag\reset_state.py --selftest
+
+# ④ REC / DEEPWIN 判据：先自证解析，再判一份真抓包（要 .bin，文本帧在 .txt 里已被打碎）
+& $py diag\verify_rec_deepwin.py --selftest
+& $py diag\verify_rec_deepwin.py artifacts\logs\cap_XXXX.bin
 
 # ④ 时序闸门（没有报表目录时退出码 2，不会假装通过）
 & $py diag\chk_timing.py --selftest

@@ -264,8 +264,25 @@ typedef signed long long   s64;
 #define IDX_RTL_CAPS      81
 #define RTL_CAP_TRIGOPEN    0x1U
 #define RTL_CAP_RV_TASK     0x2U
+/* ★ v1.15.0（core_v21）：bit2 从这一版起 = **DEEP_FEED**（见下面那一段）。
+ * 旧的 `RTL_CAP_IROM_ARST` 名字保留（同值 0x4）：v1.3.2 的编号表里 bit2 写的是
+ * "IROM 异步复位（R14）已修"，但**从没有**任何已发布核在 RTL_CAPS 里置过这一位
+ * （core_v15..v20 的 caps 实测都是 0x…1B / 0x…1，即 bit0/1/3/4）⇒ core_v21 把它
+ * 重新分配给 DEEP_FEED。固件里**不要**再拿 RTL_CAP_IROM_ARST 判 IROM 复位，
+ * 新代码一律用 RTL_CAP_DEEP_FEED。 */
 #define RTL_CAP_IROM_ARST   0x4U
 #define RTL_CAP_CPU_RD_EXT  0x8U
+/* ★ v1.15.0：`RTL_CAPS.bit2 = DEEP_FEED = 0x0000_0004` —— 深存储记录区由采样流
+ *   **直接喂**（`deep_mem.wr_en` 不再跟 FIFO 的 `!full`/弹出走），于是固件可以在
+ *   `REC` 武装之后**立刻返回**、采集期间一个 FIFO 样本都不排空。
+ * 为什么这一位的语义必须"先读 caps 再决定路径"（与 rvz_feature() 同一条纪律）：
+ *   core_v20 及以前没有它 ⇒ 深存储还是"FIFO 满就停写"的老形态，固件必须
+ *   "边排空边等 done"（= `CAP t` 的那套），否则记录永远收不满、done 永远不来。
+ *   不带这一位探测就按新路径跑 ⇒ 老位流上 `REC` 会静默卡到超时；
+ *   反过来按老路径跑新位流 ⇒ 能跑但白排空、失去"武装后立刻返回"的意义。
+ * ⇒ 固件判据：有 bit2 = 解耦路径（非阻塞可用、不排空）；没有 bit2 = 老路径
+ *   （`REC` 不带 `w` 一律 501，带 `w` 退回边排空边等）。 */
+#define RTL_CAP_DEEP_FEED   0x4U
 /* ★ v1.4.0（B1）：`bit4 = 邮箱**在 CPU 侧真的可达**`。
  * 为什么 bit1 不够（这是本项目自己踩的坑，写在这里免得再犯）：core_v13/v14 的
  *   `rv_bridge` 里**寄存器**是做了的（PS 写 79、读 80 都正常），但**软核的地址通路
@@ -513,7 +530,7 @@ typedef signed long long   s64;
  * 三个开关只做一件事：把**冻结区**（AWG/DAC/BODE/FEATX）从产品固件里整段裁掉，
  * 产品构建 `-ProdMin` 同时定义 SCOPE_NO_AWG / SCOPE_NO_BODE（外加既有的
  * SCOPE_NO_RVZ / SCOPE_NO_RVLOAD / SCOPE_RVZIP_EN=0）；测试构建 `-Host`
- * **一个都不带** ⇒ 冻结区代码与 485 条判据原样保留（脚本拒绝把两者混用）。
+ * **一个都不带** ⇒ 冻结区代码与全部判据原样保留（脚本拒绝把两者混用；v1.15.0 起 host 总数 536）。
  *   SCOPE_NO_AWG   ：不编 `AWG`/`DAC` 命令、DAC 影子/频率律/探测（hw 仍在，命令 404）
  *   SCOPE_NO_BODE  ：不编 `BODE` 命令、频点表/ARM 扫频 + PL 扫频器入口
  *   SCOPE_NO_FEATX ：不编 `FEATX`（它只服务 RVLOAD 载入的内置镜像）
@@ -624,6 +641,22 @@ typedef signed long long   s64;
 
 #define SCOPE_DEEP_DEPTH  131072U    /* 记录区深度 2^17（满环时 idx70.depth 回绕成 0） */
 #define SCOPE_DEEP_FRAME  SCOPE_NS_MAX  /* 一帧 1024 点（沿用 FMT 1 帧型） */
+
+/* ---- v1.15.0：`REC` / `DEEPWIN` 两个新命令的参数域 -------------------------
+ * 这两个命令把 `FMT 4` 的深存储从"一整条 CAP 回读 128 帧（≈23 s）"拆成
+ * **武装/冻结**与**按窗回读**两步，GUI 的"记录页"靠它们边采集边看：
+ *   REC <n> [t] [w]   武装一次记录（pre = 1024×n + post = 1024），默认立刻返回；
+ *   DEEPWIN <s> <len> 从**已冻结**的记录里读一段（≤ 8 帧），窗口可任意平移。
+ * 域与深存储本身**同源**（都是 1024 点/帧、记录区 2^17）：
+ *   · n = 0..127 ⇒ pre 最多 130048，+post 1024 = 131072 = 整环；
+ *     `n=0` 在这里兜底成 **1 帧历史**（pre=1024），与 `PRE 0` 的语义无关；
+ *   · DEEPWIN 一次最多 8192 点 = 8 帧；下一段换个 start 继续读 —— 为什么不能
+ *     一次读完 131072：@115200 整环要 23 s，而且窗口读的意义就是"只看这一段"。
+ * 下限 16 = NS 的最小帧长（协议 §2.5-6），比它更短的窗口开不出一帧。 */
+#define SCOPE_REC_PRE_FRAMES  127U       /* pre = 1024×n 的 n 上界（== SCOPE_PRE_MAX） */
+#define SCOPE_REC_POST        1024U      /* 触发后固定一帧（与 FMT 4 / PRE 同口径） */
+#define SCOPE_DEEPWIN_LEN_MIN 16U        /* == NS 下限 */
+#define SCOPE_DEEPWIN_LEN_MAX 8192U      /* 8 帧：一次窗口读的传输上限 */
 
 /* 三个通道的 DRP 结果寄存器地址（VAUXn 地址 = 0x10 + n；与 idx39 的 ch0 同口径） */
 #define XADC_CH_AD11      0x1BU    /* VAUX11 = J5-9/10  = A18/A19 */

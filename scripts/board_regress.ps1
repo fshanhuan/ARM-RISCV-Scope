@@ -12,7 +12,7 @@
     这四类都不会让"回包对不上"这种低级断言变红，只能靠**逐桶相等**、**量纲落在 12 位码值域**、
     **rvz=skip 且 res_done=0** 这类判据。这个脚本就是把它们固化成每次发版都跑一遍的东西。
 
-    它做三件事（每件都是"刷一次板 + 固定命令 + 断言"，任一 FAIL 记一次失败，最后统一汇总）：
+    它按段做这几件事（每件都是"刷一次板 + 固定命令 + 断言"，任一 FAIL 记一次失败，最后统一汇总）：
       A. 整环包络：PRE 127 -> FMT 4（128 帧）-> FMT 6 -> 用 tools/verify_deep_env.py 逐桶比对
       B. PL 自主扫频：BODE 256 auto -> 轮询 -> 取表 -> 用 tools/verify_bode.py 校验形状/量纲/范围
       C. ETS 回归：AWG hz=fshw/4（inc=2^30）+ FMT 5 -> 必须 p=4 / period_bins=1024（AWG 流水线的守护判据）
@@ -22,13 +22,20 @@
       G. 常驻分派器（**默认就跑**，3 条）：上电即跑分派器 => 三轮 FMT 4/6
          + 末尾一条 FMT 3（RVZ 走 task 1，判 STAT rvz=ok 与 tools/verify_rvz.py 独立解码）；
          **plseq 必须单调涨**
+      H. REC / DEEPWIN / STAT rec=（**默认就跑**，3 条，v1.15.0 新增）：非阻塞 REC 只录不发
+         -> REC 阻塞版 done=1 -> PRE 2 + FMT 4 CAP 完整回读做参照 -> DEEPWIN 1024 1024 /
+         0 16 按窗回读 -> STAT，用 diag/verify_rec_deepwin.py 判 H.1/H.2/H.3
 
 .PARAMETER Bit / Elf / Ps7
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
-    缺省是**当前发行态**（v1.4.1 = `core_v15`）。
+    缺省是**当前发行态**（v1.15.0 = `core_v21`）。
+    ★ H 段（REC/DEEPWIN）要求 **core_v21 及以后**的位流（`RTL_CAPS.bit2 = DEEP_FEED`）：
+      老位流的非阻塞 `REC` 按契约回 `501 not_impl (nonblocking arm needs core_v21)`，
+      那一条会如实判 H.1 FAIL —— 不是脚本判错，是这颗位流没有 DEEP_FEED。
 
 .PARAMETER Only
-    A / B / C / D / E / F / G 里只跑一个（调试时用）；**只有 F 是 opt-in**（G 参与默认 21 条）。
+    A / B / C / D / E / F / G / H 里只跑一个（调试时用）；**只有 F 是 opt-in**，
+    A-G 里除 B/C/E（冻结区）之外的部分与 H 都参与默认跑法（默认 24 条：21 + H 段 3 条）。
 
     ★ **发版前必须跑一次 `-Only F`**（v1.4.2 起写进流程）：F 段是唯一验"整环 131072 点
     真触发"的判据，约 2.5 min 纯 UART，代价小到没理由漏。v1.4.1 就漏跑过一次
@@ -42,21 +49,26 @@
     （B 与 E 要 PL 扫频器驱动 DAC，C 要 AWG 自产信号给 ETS 做自证）。
     跳过**不是删除**：`-Only B` / `-Only C` / `-Only E` 仍可整跑，代码、RTL、判据全留在"冻结区"
     （见 `docs/冻结_DAC_v1.6.0.md`）。
-    产品门槛因此 = A5 + D5 + G3 = **13 条**（段 F 仍单独 `-Only F` 跑 3 条；不带 -SkipFrozen 的完整跑法 21 条）。
+    产品门槛因此 = A5 + D5 + G3 + H3 = **16 条**（段 F 仍单独 `-Only F` 跑 3 条；
+    不带 -SkipFrozen 的完整跑法 24 条）。
     ★ v1.9.0（T2）：RVZ 的 G.5–G.7 已从全部跑法里**删除**（产品固件里 `FMT 3` 回 501），不再是冻结而是不存在。
+    ★ v1.15.0：H 段（REC/DEEPWIN）**不依赖 DAC 扫频链**，所以跟着产品门槛一起跑；
+      `-Only H` 单独跑一次刷板 + 约 35 s 抓包。
 
 .EXAMPLE
     powershell -NoProfile -File scripts\board_regress.ps1
     powershell -NoProfile -File scripts\board_regress.ps1 -Only C
     powershell -NoProfile -File scripts\board_regress.ps1 -Only D
+    powershell -NoProfile -File scripts\board_regress.ps1 -Only H
+    powershell -NoProfile -File scripts\board_regress.ps1 -SkipFrozen
 #>
 [CmdletBinding()]
 param(
-    [string] $Bit = 'artifacts\core_v20\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
+    [string] $Bit = 'artifacts\core_v21\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
-    [string] $Ps7 = 'artifacts\core_v20\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
-    [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G')][string] $Only = '',
-    [string] $BitTag = 'core_v20',
+    [string] $Ps7 = 'artifacts\core_v21\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
+    [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H')][string] $Only = '',
+    [string] $BitTag = 'core_v21',
     [switch] $KeepGoing,
     [switch] $SkipFrozen
 )
@@ -647,6 +659,85 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
 
     } catch {
         Fail 'G 常驻分派器' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
+    }
+}
+
+# ==================================================================================
+# H. REC / DEEPWIN / STAT rec=（v1.15.0 新增，**默认参与**，3 条）
+# ==================================================================================
+# 为什么这一版必须加一节：深存储从"`CAP` 一条命令"拆成"`REC` 武装/冻结 + `DEEPWIN`
+# 按窗回读"之后，多出三处**回包长度/CRC 全都正常、只有行为错**的失败面（本仓最怕
+# 的静默错帧）：
+#   ① 非阻塞 `REC` 回了 `armed=1` 却顺手发了帧 —— GUI 记录页会收到一堆没人要的帧；
+#   ② `DEEPWIN start=<s>` 的窗口没落在 s 说的偏移上（start 没生效 / 帧对齐错位）——
+#      回读波形整体平移，点数与 CRC 依然全对；
+#   ③ `REC` 阻塞版的 `n/frames` 与 `STAT rec=` 说的不是同一条记录。
+# 判据本体在 `diag/verify_rec_deepwin.py`（H.1 只录不发 / H.2 按窗回读 == CAP 回读的
+# 同一区间 / H.3 字段自洽 + STAT 一致，另有 `--selftest` 合成字节流自证解析）。
+# 这一节只负责：刷一次板 + 跑固定命令 + 把 **.bin**（不是 .txt：二进制帧只在 .bin 里）
+# 交给它判，然后按 H.x PASS 前缀逐条记账。
+#
+# 为什么用 `REC 2 t w`（真触发）而不是 force：`REC` 的 t 路径与 `CAP t` 共用闸门/超时，
+# 是 v1.15.0 新写的分支；1 Hz 方波 + `LVL 2048` 保证 1 s 内必来沿（与 D 段同一套信号）。
+# ★ `TRG 0` 必须放在 `PRE 2` **之前**：`PRE n` 在 trig_en=1 时是"等 n 次触发再取帧"，
+#   不放掉会白等两个 1 Hz 周期；后面 `FMT 4` 的 `CAP`（force）不看闸门。
+# ★ 记录时序：`REC 2 t w` 冻结的是"REC 那条记录"；紧接着 `PRE 2` + `FMT 4` + `CAP`
+#   会**再录一份**并完整回读（3 帧 = 3072 点），`DEEPWIN` 读的就是这**最后一份**冻结
+#   记录 —— 所以 H.2 的"同一条记录"参照是 CAP 回读的那 3 帧，不是 REC 那份。
+# ★ 非阻塞 `REC 2` 放在**最后一条**（force，不碰闸门）有两个理由：
+#   ① 它后面没有别的命令要 arm ⇒ 不测"武装中再武装"这条 RTL 没验证过的路径；
+#   ② H.1 的窗口 = "该命令回显 → 下一条命令回显"，放在末条时窗口就是"回显 → [SCRIPT END]",
+#      判"只录不发"最干净。锁定 done=1 的那条记录由前面的阻塞版负责，互不干扰。
+# 命令顺序：REC 阻塞 t w(H.3) -> TRG 0 -> PRE 2/FMT 4/CAP(H.2 参照) -> DEEPWIN 1024 1024
+#           (H.2a) -> DEEPWIN 0 16(H.2b) -> STAT(H.3) -> REC 2 非阻塞(H.1)
+if (($Only -eq '' -or $Only -eq 'H') -and -not $stop) {
+    Say ''
+    Say '[H] REC / DEEPWIN / STAT rec=（只录不发 + 按窗回读 == 记录 + 字段自洽）' 'Cyan'
+    try {
+        $c = Invoke-Capture -Tag 'rec-deepwin' -CapSec 35 `
+            -Cmds ('AWG 1 200 128 sq,LVL 2048,TRG 1 R,STAT,REC 2 t w,TRG 0,' +
+                   'PRE 2,FMT 4,CAP,DEEPWIN 1024 1024,DEEPWIN 0 16,STAT,REC 2')
+        $text = Get-CapText $c.Txt
+
+        # ★ 报告让 verifier 另写一份 UTF-8 文件、再用 `Get-Content -Encoding UTF8` 读：
+        #   PS 5.1 抓 native stdout 时按**控制台代码页**解码，中文 FAIL 文案在
+        #   cp936/65001 混用的环境里会变乱码（判据前缀虽是 ASCII、不受影响，但人看的
+        #   原因不能花）。抓包路径仍是 .bin（二进制帧只在 .bin 里）。
+        $vRep = Join-Path $env:TEMP ('board_regress_h_' + $c.Stamp + '.txt')
+        # ★ 不把 stderr 并进 stdout（`2>&1`）：PS 5.1 会把 native stderr 当
+        #   NativeCommandError，配上 `$ErrorActionPreference='Stop'` 会抛假异常。
+        #   真出错（traceback）时它照常打到控制台，报告文件缺席会在下一行 throw。
+        & $py 'diag\verify_rec_deepwin.py' $c.Bin --report $vRep | Out-Null
+        if (-not (Test-Path $vRep)) { throw ('verify_rec_deepwin 没写出报告: ' + $vRep) }
+        $vlines = @(Get-Content $vRep -Encoding UTF8)
+        $vtext = ($vlines -join "`n")
+
+        # ★ 逐条按 `H.x PASS` 前缀记账（3 条），而不是只看退出码：这样一条红的时候
+        #   另外两条的 PASS 不会被吞掉，汇总里的条数也与 A-G 同口径。
+        $checks = [ordered]@{
+            'H.1' = '非阻塞 REC 只录不发（armed=1/done=0，命令之间 0 帧）'
+            'H.2' = 'DEEPWIN start=1024/len=1024 与 CAP 回读第 2 帧逐点相等（含 0/16 边界）'
+            'H.3' = 'REC 阻塞版字段自洽 + STAT rec= 与回包一致'
+        }
+        foreach ($cid in $checks.Keys) {
+            if ($vtext -match ('(?m)^' + [regex]::Escape($cid) + '\s+PASS')) {
+                Pass ("{0} {1}" -f $cid, $checks[$cid])
+            } else {
+                $why = @($vlines | Where-Object { $_ -match ('^' + [regex]::Escape($cid) + '\s+FAIL') })
+                if ($why.Count -eq 0) { $why = @($vlines | Select-Object -Last 4) }
+                Fail ("{0} {1}" -f $cid, $checks[$cid]) (($why -join ' | ') -replace '\s+', ' ')
+            }
+        }
+        # 老位流（core_v20 及以前）没有 DEEP_FEED：非阻塞 REC 按契约回 501，
+        # H.1 会如实红 —— 这里把 501 原文回显出来，避免看的人以为是脚本判错。
+        $rec501 = Get-ReplyLine $text 'ERR 501'
+        if ($rec501) {
+            Say ("  [info] 抓包里有 501: {0}（H 段要求 core_v21+ 的 DEEP_FEED 位流）" -f $rec501) 'Yellow'
+        }
+        Say ("  [info] 抓包: {0}" -f $c.Txt) 'DarkGray'
+    } catch {
+        Fail 'H REC/DEEPWIN' $_.Exception.Message
         if (-not $KeepGoing) { $stop = $true }
     }
 }

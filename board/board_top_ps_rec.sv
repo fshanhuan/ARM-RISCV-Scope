@@ -407,12 +407,19 @@ module board_top_ps_rec #(
     logic [10:0] adc_frame_pos;
 
     /* ★ W4（2026-12-01）：深存储边带
-     *   写侧抽头 ← xadc_sampler 的 fifo_wr / fifo_wdata（FIFO 入口）
+     *   写侧抽头 ← xadc_sampler 的 deep_wr / deep_wdata（★ core_v21 起换成专用线）
      *   控制/回读 ↔ rec_mmio 的 idx65..70
      *   触发        ← trigger_unit 的 fired（粘滞位；上升沿由 deep_mem 自己取）
      *                 | rec_mmio 的 idx65.bit1（软件强制，单拍脉冲） */
     logic        adc_fifo_wr;
     logic [15:0] adc_fifo_wdata;
+    /* ★★ core_v21（2026-12-14）：深存储**专用**写使能/数据（DEEP_FEED）。
+     * 为什么另开两根而不继续用 adc_fifo_wr：那一根 = `do_wr`，含 FIFO `!full` 与
+     * 块门控 `blk_ok` ⇒ FIFO 满 / 块收满时深存储被迫一起停（老 §12.4 的代价）。
+     * 新的 `deep_wr` 不含这两项，判决式与数据来源见 board/xadc_sampler.sv 文件头
+     * 「core_v21 深存储写使能解耦」；FIFO 那一路（含 W7 的弹出 tap）一个字没动。 */
+    logic        adc_deep_wr;
+    logic [15:0] adc_deep_wdata;
     logic        deep_arm, deep_force, deep_abort;
     /* ★ core_v13（2026-12-07）：idx65.bit3 = 预触发放行电平（rec_mmio → 采样器）。
      * 一根线直连，中间没有任何加工：写寄存器 = 下一拍写闸门就放行（或关掉）。 */
@@ -765,10 +772,16 @@ module board_top_ps_rec #(
         .rd_data (adc_rd_data), .level (adc_level),
         .full (adc_full), .overflow (adc_ovf), .sample_cnt (adc_cnt),
         .last_data (adc_last), .sample_stb (adc_sample_stb),
-        /* ★ W4（2026-12-01）：FIFO **写入侧**抽头 → deep_mem（见 §3d）。
-         *   只引出、不改判决：FIFO 的指针/level/mem 模板一个字没动。 */
+        /* ★ W4（2026-12-01）：FIFO **写入侧**抽头（历史端口，保留给既有 TB/门禁）。
+         *   只引出、不改判决：FIFO 的指针/level/mem 模板一个字没动。
+         * ★ core_v21：深存储**不再**接这里（它接下面那两根专用线）。 */
         .fifo_wr    (adc_fifo_wr),
         .fifo_wdata (adc_fifo_wdata),
+        /* ★★ core_v21（2026-12-14）：深存储专用写使能/数据（DEEP_FEED）→ §3d deep_mem。
+         *   deep_wr 与 fifo_wr 同源但**不含** `full` / 块门控 ⇒ FIFO 满或块收满时
+         *   深存储照写；数据与 fifo_wdata 同源（同一拍 rx）。 */
+        .deep_wr    (adc_deep_wr),
+        .deep_wdata (adc_deep_wdata),
 
         /* v1 采集引擎：配置来自 rec_mmio 的 idx47..50，状态回 idx54 */
         .run       (adc_run),
@@ -806,7 +819,8 @@ module board_top_ps_rec #(
      * `board/deep_mem.sv`：131072 点（2^17）环形记录 + 真预触发 + 回读窗口。
      *
      * 数据流（一路旁听、一路命令/状态）：
-     *   采样器`do_wr`/`rx` ──(fifo_wr/fifo_wdata)──> deep_mem.wr_en/wr_data
+     *   采样器`deep_wr`/`rx` ──(deep_wr/deep_wdata)──> deep_mem.wr_en/wr_data
+     *     （★ core_v21 起换这根专用线；core_v20 及以前接的是 fifo_wr/fifo_wdata）
      *   trigger_unit.fired ─┐
      *   idx65.bit1 强制    ─┴─(或)─> deep_mem.trig（deep_mem 自己取上升沿）
      *   idx65/66/67/68 ──> deep_mem.arm/pre/post/rd_addr
@@ -820,9 +834,14 @@ module board_top_ps_rec #(
      *   ★ 所以固件重新采集前必须先清 fired（TRIG_CTL.clear / GCTL.RESET /
      *     RUN 下降沿都会清），否则下一次 arm 时 fired 还高着，就没有新的上升沿。
      *
-     * ★ wr_en 接的是 `do_wr`（含 run / 触发闸门 / 块门控 / !full）⇒ **FIFO 满时
-     *   深存储也停**。要连续录满 131072 点，PS 必须同时排空 FIFO（或用 RATE_DIV），
-     *   否则深存储跟着 FIFO 一起停在 1024 点。见 docs/寄存器表_v1.md §12.4。
+     * ★★ core_v21（2026-12-14）：**wr_en 不再接 `do_wr`，改接 `deep_wr`**（DEEP_FEED）。
+     *   `do_wr` 含 run / 触发闸门 / 块门控 / `!full` ⇒ 老行为下 **FIFO 满时深存储也停**，
+     *   要连续录满 131072 点，PS 必须同时排空 FIFO（旧 §12.4 的第 1 条代价）。
+     *   `deep_wr = run && 抽取相位命中 && (!trig_en || fired || trig_open)`：
+     *   **不含** `full`、**不含**块门控 ⇒ FIFO 满 / PROD 2 块收满期间深存储照写；
+     *   触发闸门照旧（`trig_en=1 / trig_open=0` 时触发前零深写）。
+     *   数据仍与 FIFO 同源（同一拍 `rx`），只是"要不要写"的判决解耦了。
+     *   见 board/xadc_sampler.sv 文件头「core_v21 深存储写使能解耦」与 §12.4。
      *
      * ★★ core_v13（2026-12-07）：**预触发历史的前提 —— 写闸门必须放行**。
      *   `trig_en` 一位原来同时管两件事：
@@ -894,8 +913,8 @@ module board_top_ps_rec #(
     deep_mem #(.AW (17)) u_deep (
         .clk      (fclk),
         .rst      (rst),
-        .wr_en    (adc_fifo_wr),
-        .wr_data  (adc_fifo_wdata),
+        .wr_en    (adc_deep_wr),
+        .wr_data  (adc_deep_wdata),
         .arm      (deep_arm),
         .abort    (deep_abort),
         .trig     (deep_trig),

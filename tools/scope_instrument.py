@@ -21,6 +21,54 @@ RECORD_FRAME = 1024
 BUCKETS = 1024
 TIMEBASES = (5e-5, 1e-4, 2e-4, 5e-4, .001, .002, .005, .01, .02, .05, .1)
 
+# ---- v1.15.0 触发前后回看（REC / DEEPWIN / STAT rec=）----------------------
+# 固件契约（与固件队友对齐，字段名不许改）：
+#   REC <n> [t] [w]    n=0..127 = 触发前帧数（pre=1024*n，0 按 1 帧兜底），post=1024；
+#                      不带 w 为非阻塞武装，立即回 `# REC armed=1 ... done=0 trig=0`；
+#                      带 w 为阻塞版，回 done=1 n=.. frames=.. trig=.. ms=.. early=..。
+#   DEEPWIN <s> <l>    16<=l<=8192，start+len<=n；回 ceil(l/1024) 帧 LE16 + 收尾
+#                      `# DEEPWIN start=.. len=.. n=.. frames=.. first_seq=..`。
+#   STAT               追加 `rec=<armed>/<warm>/<done>/<early>/<trig>`。
+#   STOP               只中止「已武装且未 done」的记录，已冻结的记录保留。
+# 所以取数必须先 STOP，避免 PROD 预览帧与 CAP/DEEPWIN 帧在串口上交错。
+RECORD_POST = 1024
+DEEPWIN_MIN = 16
+DEEPWIN_MAX = 8192
+DEEPWIN_CACHE = 8
+STAT_POLL_S = 0.2          # 轮询 STAT 的节奏：200 ms（界面不阻塞）
+WINDOW_DEBOUNCE_MS = 100   # 视口取窗防抖：连续拖动只取最后一次
+ENV_FPS = 22
+STAT_POLL_LIMIT = 3000     # 最多等 ~10 分钟，超时才报超时
+FW_REC_MAJOR = 1
+FW_REC_MINOR = 15
+
+
+def fw_version(value):
+    """`1.15.0` -> (1, 15, 0)；解析不了就返回 ()（不猜版本）。"""
+    parts = []
+    for token in str(value or "").split("."):
+        try:
+            parts.append(int(token))
+        except ValueError:
+            return ()
+    return tuple(parts)
+
+
+def parse_rec_state(value):
+    """解析 STAT 的 `rec=<armed>/<warm>/<done>/<early>/<trig>`；坏值返回 None。"""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split("/")
+    if len(parts) != 5:
+        return None
+    try:
+        numbers = [int(part) for part in parts]
+    except ValueError:
+        return None
+    return dict(zip(("armed", "warm", "done", "early", "trig"), numbers))
+
 # ★ 电压显示不是"做不到"，而是要分清"标称"和"实测校准":
 #   板级事实：XADC 辅助通道（AD11/AD6）量程 0–1 V，12 位码 0..4095
 #   （board/xadc_sampler.sv 与 board/meas_unit.sv 的换算；1 码 = 244.14 µV）。
@@ -89,6 +137,7 @@ class Command:
     status: str = ""
     received: list = field(default_factory=list, init=False)
     result: dict = field(default_factory=dict, init=False)
+    error: dict | None = field(default=None, init=False)
     complete: bool = field(default=False, init=False)
 
     def accept(self, frame, event):
@@ -104,6 +153,26 @@ class Command:
 
 
 @dataclass
+class Delay:
+    """工作流里的等待步：不阻塞界面（tick 到点后 advance）。"""
+    seconds: float
+    status: str = ""
+
+
+@dataclass
+class DeepWindow:
+    """一次 DEEPWIN 取回的样点级窗口（按 (start, len) 缓存去重）。"""
+    start: int
+    length: int
+    samples: list
+    first_seq: int = 0
+
+    @property
+    def end(self):
+        return self.start + self.length
+
+
+@dataclass
 class DeepRecord:
     samples: list
     fs: int
@@ -114,6 +183,30 @@ class DeepRecord:
     envelope_source: str = ""
     raw: bytes = b""
     settings: dict = field(default_factory=dict)
+    # v1.15.0：n 是记录总样点数（包络预览记录没有完整 samples）；windows 是
+    # DEEPWIN 取回的样点级窗格；full 只在模拟/慢速导出时保存完整样点。
+    total: int = 0
+    windows: dict = field(default_factory=dict)
+    full: list = field(default_factory=list)
+    early: bool = False
+    rec_ms: int = 0
+    trig_ptr: int = 0
+    layer: str = ""
+
+    def __post_init__(self):
+        if not self.total:
+            self.total = len(self.samples)
+        if not self.layer:
+            self.layer = "raw" if self.samples else "envelope"
+
+    @property
+    def n(self):
+        return self.total or len(self.samples)
+
+    @property
+    def all_samples(self):
+        """完整样点：优先 samples，其次模拟数据里隐藏的 full。"""
+        return self.samples or self.full
 
     @classmethod
     def read(cls, frames, trailer, fs):
@@ -128,8 +221,31 @@ class DeepRecord:
         # The firmware reads offsets relative to the record start. The reported
         # trig field is a physical ring pointer, not an offset in these frames.
         trigger_index = n - RECORD_FRAME if trailer["mode"] == "t" else None
-        return cls([value for frame in frames for value in frame["values"]],
-                   fs, frames[0]["ch"], trigger_index)
+        record = cls([value for frame in frames for value in frame["values"]],
+                     fs, frames[0]["ch"], trigger_index)
+        record.total = n
+        return record
+
+    @classmethod
+    def from_envelope(cls, frames, trailer, fs, channel, trigger_index, early=False):
+        """v1.15.0 冻结记录：只收 1,024 桶包络（2 帧 MIN/MAX），样点按需 DEEPWIN。"""
+        n = trailer.get("n")
+        buckets = trailer.get("buckets")
+        groups = trailer.get("groups")
+        if (not isinstance(n, int) or not 2 * RECORD_FRAME <= n <= 128 * RECORD_FRAME
+                or not isinstance(buckets, int) or buckets != BUCKETS
+                or not isinstance(groups, int) or groups != n // BUCKETS or not fs):
+            raise ValueError("冻结记录的包络收尾信息无效")
+        cls.check_frames(frames, 2, "env", channel)
+        pairs = [value for frame in frames for value in frame["values"]]
+        if len(pairs) != 2 * BUCKETS:
+            raise ValueError("包络点数与 1,024 桶不匹配")
+        low, high = protocol.split_envelope(pairs)
+        if any(lo > hi for lo, hi in zip(low, high)):
+            raise ValueError("包络最小值大于最大值")
+        record = cls([], fs, channel, trigger_index, low, high, "RISC-V",
+                     total=n, early=early, layer="envelope")
+        return record
 
     @staticmethod
     def check_frames(frames, count, encoding, channel=None, start_seq=None):
@@ -145,41 +261,149 @@ class DeepRecord:
 
     def verify_envelope(self, frames, trailer, source, start_seq=None):
         self.check_frames(frames, 2, "env", self.channel, start_seq)
-        group = len(self.samples) // BUCKETS
+        group = self.n // BUCKETS
         if (trailer.get("n"), trailer.get("buckets"), trailer.get("groups")) != (
-                len(self.samples), BUCKETS, group):
+                self.n, BUCKETS, group):
             raise ValueError("包络与原始记录的点数不匹配")
         pairs = [value for frame in frames for value in frame["values"]]
         low, high = protocol.split_envelope(pairs)
+        samples = self.all_samples
         for b, (minimum, maximum) in enumerate(zip(low, high)):
-            block = self.samples[b * group:(b + 1) * group]
+            block = samples[b * group:(b + 1) * group]
             if (min(block), max(block)) != (minimum, maximum):
                 raise ValueError(f"第 {b + 1} 桶包络与原始样点不一致")
         self.minimum, self.maximum, self.envelope_source = low, high, source
 
+    # -- 窗口缓存 -----------------------------------------------------------
+    def add_window(self, start, length, samples, first_seq=0):
+        self.windows[(start, length)] = DeepWindow(start, length, list(samples), first_seq)
+        while len(self.windows) > DEEPWIN_CACHE:
+            self.windows.pop(next(iter(self.windows)))
+
+    def window(self, start, length):
+        return self.windows.get((start, length))
+
+    def window_for(self, start, end):
+        """返回完整覆盖 [start, end) 的缓存窗口；没有就 None。"""
+        for window in self.windows.values():
+            if window.start <= start and end <= window.end:
+                return window
+        return None
+
     def write(self, folder):
         folder = Path(folder)
         origin = self.trigger_index or 0
+        samples = self.all_samples
+        if samples:
+            rows = ((i, f"{(i - origin) / self.fs:.10g}", v) for i, v in enumerate(samples))
+        else:
+            # 只有包络 + 已取回窗格时，waveform.csv 只写已知窗格的样点（诚实标注）。
+            rows = ((window.start + i, f"{(window.start + i - origin) / self.fs:.10g}", v)
+                    for window in sorted(self.windows.values(), key=lambda w: w.start)
+                    for i, v in enumerate(window.samples))
         with (folder / "waveform.csv").open("w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.writer(handle)
             writer.writerow(("sample_index", "time_s", "adc_code"))
-            writer.writerows((i, f"{(i - origin) / self.fs:.10g}", v)
-                             for i, v in enumerate(self.samples))
+            writer.writerows(rows)
         if self.minimum:
-            group = len(self.samples) // BUCKETS
+            group = self.n // BUCKETS
             with (folder / "envelope.csv").open("w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(("bucket", "start_time_s", "end_time_s", "min_code", "max_code"))
                 writer.writerows((i, f"{(i * group - origin) / self.fs:.10g}",
                                   f"{((i + 1) * group - 1 - origin) / self.fs:.10g}", low, high)
                                  for i, (low, high) in enumerate(zip(self.minimum, self.maximum)))
+        if self.windows and not samples:
+            with (folder / "windows.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(("window_start", "window_len", "sample_index", "time_s", "adc_code"))
+                writer.writerows((window.start, window.length, window.start + i,
+                                  f"{(window.start + i - origin) / self.fs:.10g}", v)
+                                 for window in sorted(self.windows.values(),
+                                                      key=lambda w: w.start)
+                                 for i, v in enumerate(window.samples))
         if self.raw:
             (folder / "capture.bin").write_bytes(self.raw)
         metadata = dict(self.settings, sampling_rate=self.fs, channel=self.channel,
-                        samples=len(self.samples), trigger_index=self.trigger_index,
-                        envelope_source=self.envelope_source)
+                        samples=self.n, cached_samples=len(samples),
+                        trigger_index=self.trigger_index,
+                        envelope_source=self.envelope_source, layer=self.layer,
+                        early=self.early, rec_ms=self.rec_ms,
+                        windows=sorted((w.start, w.length) for w in self.windows.values()))
         (folder / "settings.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2),
                                                encoding="utf-8")
+
+    def write_view(self, folder, first, last, layer_text):
+        """导出当前视口：样点（若已取回）+ 覆盖该区间的桶级包络。"""
+        folder = Path(folder)
+        origin = self.trigger_index or 0
+        first, last = max(0, first), min(self.n, max(first + 1, last))
+        window = self.window_for(first, last)
+        rows = []
+        if window is not None:
+            for index in range(first, last):
+                rows.append((index, f"{(index - origin) / self.fs:.10g}",
+                             window.samples[index - window.start]))
+        elif self.all_samples:
+            for index in range(first, last):
+                rows.append((index, f"{(index - origin) / self.fs:.10g}",
+                             self.all_samples[index]))
+        with (folder / "view.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(("sample_index", "time_s", "adc_code"))
+            writer.writerows(rows)
+        if self.minimum:
+            group = self.n // BUCKETS
+            low_bucket = max(0, first // group)
+            high_bucket = min(BUCKETS, (last + group - 1) // group)
+            with (folder / "view_envelope.csv").open("w", encoding="utf-8-sig",
+                                                     newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(("bucket", "min_code", "max_code"))
+                writer.writerows((b, self.minimum[b], self.maximum[b])
+                                 for b in range(low_bucket, high_bucket))
+        (folder / "view.json").write_text(json.dumps(
+            {"start": first, "len": last - first, "layer": layer_text,
+             "samples": len(rows), "sampling_rate": self.fs,
+             "trigger_index": self.trigger_index}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+
+
+def build_window(frames, trailer, start, length):
+    """校验一包 DEEPWIN 回复：ceil(len/1024) 帧、ns=min(1024,剩余)、seq 连续。
+
+    固件 fn_deepwin 已经做过 `(w >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK`，帧里的值
+    就是 0..4095 的 12 位码（与 fifo_drain / CAP 同一口径）。这里严格按 12 位码
+    校验，**不做任何移位/归一化**：越界就说明帧口径不一致（或帧坏了），
+    直接报错，不能靠"低 4 位全 0"这类启发式猜——它会把合法的 16 倍数数据错移，
+    也会掩盖真实问题。
+    """
+    if not isinstance(length, int) or not DEEPWIN_MIN <= length <= DEEPWIN_MAX:
+        raise ValueError("窗口长度超出 16..8192")
+    n = trailer.get("n")
+    count = trailer.get("frames")
+    expected = math.ceil(length / RECORD_FRAME)
+    if (not isinstance(n, int) or not isinstance(start, int) or start < 0
+            or start + length > n or count != expected or len(frames) != expected):
+        raise ValueError("窗口收尾信息与请求不一致")
+    first_seq = trailer.get("first_seq")
+    values = []
+    for i, frame in enumerate(frames):
+        want = min(RECORD_FRAME, length - len(values))
+        if (frame.get("encoding") not in ("raw", "pack12") or frame["ns"] != want
+                or not frame.get("crc_ok")):
+            raise ValueError("窗口帧有缺失或校验错误")
+        if isinstance(first_seq, int) and frame["seq"] != (first_seq + i) & 0xFFFFFFFF:
+            raise ValueError("窗口帧序号不连续")
+        for value in frame["values"]:
+            if not isinstance(value, int) or not 0 <= value <= 4095:
+                raise ValueError("窗口帧样点超出 12 位码 0..4095（帧口径不一致，"
+                                 f"实际 {value!r}）")
+        values.extend(frame["values"])
+    if len(values) != length:
+        raise ValueError("窗口点数与请求不一致")
+    return DeepWindow(start, length, values,
+                      first_seq if isinstance(first_seq, int) else 0)
 
 
 STYLE = """
@@ -256,6 +480,20 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.demo_last = 0.0
             self.record = None
             self.record_bytes = None
+            self.recording = False
+            self.rec_trigger = False
+            self.rec_stat = None
+            self.record_legacy = False
+            self.record_armed = False
+            self.cancel_requested = False
+            self.record_state = ""
+            self.record_early = False
+            self.record_arm_count = 0
+            self.window_request = None
+            self.window_generation = 0
+            self._export_folder = None
+            self.fft_restore_env = False
+            self.delay_until = 0.0
             self.replay_frames = deque(maxlen=130)
             self.replay_info = self.load_replay_info() if replay else {}
             self.workflow = None
@@ -279,6 +517,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self.tick)
             self.timer.start(30)
+            self.window_timer = QtCore.QTimer(self)
+            self.window_timer.setSingleShot(True)
+            self.window_timer.timeout.connect(self.fetch_window)
             if isinstance(transport, scope.MailboxTransport) and getattr(args, "auto_boot", False):
                 self.boot_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="board-startup")
                 self.start_boot("check", scope_board_boot.pl_configured, args.xsdb)
@@ -451,6 +692,14 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.sync_display.setToolTip("自由采集时，把周期波形的上升沿对齐到显示起点。原始样点和导出时间保持原样。")
             self.sync_display.toggled.connect(self.draw_scope)
             toolbar.addWidget(self.sync_display)
+            # P1：板端包络预览（ENV 1）。默认开：预览帧率约 22 fps，省 USB 带宽；
+            # 代价是只有桶级 min/max，平均值/RMS/频率这类逐点统计显示「—」。
+            self.env_preview = QtWidgets.QCheckBox("包络预览（ENV 1）")
+            self.env_preview.setToolTip("板端按桶计算最小值/最大值，约 22 fps。"
+                                        "包络帧下平均值/RMS/频率显示「—」；切频谱/测量前会自动发 ENV 0。")
+            self.env_preview.setChecked(self.settings.value("view/env_preview", True, bool))
+            self.env_preview.toggled.connect(self.env_preview_toggled)
+            toolbar.addWidget(self.env_preview)
             self.measure_menu = QtWidgets.QMenu(self)
             self.measure_menu.addAction("板端测量", lambda: self.board_measurement("MEAS"))
             self.measure_menu.addAction("板端 FFT", lambda: self.board_measurement("FFT"))
@@ -538,7 +787,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             readings, readout = self.panel()
             row = QtWidgets.QHBoxLayout()
             self.readings = {}
-            for name in ("频率", "峰峰值", "平均值", "采样率"):
+            for name in ("频率", "峰峰值", "平均值", "RMS", "采样率"):
                 group = QtWidgets.QVBoxLayout()
                 group.addWidget(self.label(name))
                 value = self.label("—", "reading")
@@ -557,9 +806,21 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.depth = self.combo([(f"{n:,} 点", n) for n in (2048, 3072, 8192, 32768, 65536, 131072)], 3072)
             self.depth.currentIndexChanged.connect(self.record_hint)
             row.addWidget(self.depth)
-            self.deep_trigger_button = self.button("单次触发", lambda: self.capture_record(True), row, primary=True)
+            self.deep_trigger_button = self.button("触发记录", lambda: self.capture_record(True), row, primary=True)
+            self.deep_trigger_button.setToolTip("发 REC（非阻塞）武装板端触发记录；激活后保持连续预览，"
+                                                "STAT 轮询到 done 后先 STOP 再读取记录数据。")
             self.deep_force_button = self.button("立即记录", lambda: self.capture_record(False), row)
+            self.deep_force_button.setToolTip("不等硬件触发，武装后立即记录整段。")
+            self.cancel_button = self.button("取消武装", self.cancel_arming, row)
+            self.cancel_button.setToolTip("中止「已武装但还没 done」的触发记录（发 STOP）。"
+                                          "已冻结（done）的记录不会被删除。")
+            self.cancel_button.setEnabled(False)
+            self.deep_continuous = QtWidgets.QCheckBox("连续触发记录")
+            self.deep_continuous.setToolTip("一次记录完成后自动重新武装，适合观察稀疏事件。")
+            row.addWidget(self.deep_continuous)
             row.addStretch()
+            self.export_raw_button = self.button("导出原始记录（慢，约 23 s）", self.export_raw_record, row)
+            self.export_raw_button.setToolTip("老 FMT 4 + CAP 流程：完整取回全部原始样点再保存（约 23 s）。")
             self.save_record_button = self.button("保存本次记录…", self.save_record, row)
             layout.addLayout(row)
             trigger_row = QtWidgets.QHBoxLayout()
@@ -574,9 +835,12 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.record_level.setSuffix(" LSB")
             self.record_level.valueChanged.connect(self.record_hint)
             trigger_row.addWidget(self.record_level)
+            self.export_view_button = self.button("导出当前视口", self.export_view, trigger_row)
+            self.export_view_button.setToolTip("把当前缩放区间内的样点（若已取回）与覆盖它的桶级包络另存。")
             trigger_row.addWidget(self.label("通道和采样率沿用示波器设置"), 1)
             layout.addLayout(trigger_row)
             self.record_info = self.label("")
+            self.record_info.setWordWrap(True)
             layout.addWidget(self.record_info)
             self.progress = QtWidgets.QProgressBar()
             self.progress.hide()
@@ -591,8 +855,20 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.overview.addItem(self.region, ignoreBounds=True)
             self.region.hide()
             layout.addWidget(self.overview, 2)
-            layout.addWidget(self.label("原始波形 · 每个采样点", "section"))
+            detail_head = QtWidgets.QHBoxLayout()
+            detail_head.addWidget(self.label("原始波形 · 样点级窗口", "section"))
+            self.layer_label = self.label("桶级预览")
+            self.layer_label.setWordWrap(True)
+            detail_head.addWidget(self.layer_label, 1)
+            layout.addLayout(detail_head)
             self.detail = self.plot("detail")
+            # 双层渲染：底层桶级包络带（概览同一份 1,024 桶），上层是 DEEPWIN 取回的
+            # 样点级折线。窗口没回来之前只显示包络带，不让用户把桶级当样点读。
+            self.detail_band_min = self.detail.plot(pen=pg.mkPen("#3f7180", width=1))
+            self.detail_band_max = self.detail.plot(pen=pg.mkPen("#3f7180", width=1))
+            self.detail_fill = pg.FillBetweenItem(self.detail_band_min, self.detail_band_max,
+                                                  (98, 220, 231, 40))
+            self.detail.addItem(self.detail_fill)
             self.detail_curve = self.detail.plot(pen=pg.mkPen("#62dce7", width=1.4))
             self.detail_curve.setDownsampling(auto=True, method="peak")
             self.detail_curve.setClipToView(True)
@@ -610,8 +886,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if self.record is not None:
                 # 记录已经画出来了：参数改动只对下一次采集生效 —— 说清楚，
                 # 否则用户会以为"改了边沿/电平，图上怎么没变"。
-                self.record_info.setToolTip("修改记录参数后，点「单次触发」或「立即记录」重新采集才会生效。")
-                changed = (self.depth.currentData() != len(self.record.samples)
+                self.record_info.setToolTip("修改记录参数后，点「触发记录」或「立即记录」重新采集才会生效。")
+                changed = (self.depth.currentData() != self.record.n
                            or self.record_edge.currentData() != self.record.settings.get("edge")
                            or self.record_level.value() != self.record.settings.get("level_code"))
                 if changed:
@@ -619,7 +895,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 return
             depth = self.depth.currentData()
             self.record_info.setToolTip("")
-            self.record_info.setText(f"单次触发保留 {depth - RECORD_FRAME:,} 个触发前样点和 1,024 个触发后样点。")
+            self.record_info.setText(f"触发记录保留 {depth - RECORD_FRAME:,} 个触发前样点和 1,024 个触发后样点；"
+                                     "记录视图先给 1,024 桶概览，拖动选区后再取回样点级窗口。")
 
         def toggle_diagnostics(self):
             self.diagnostics.setVisible(not self.diagnostics.isVisible())
@@ -639,6 +916,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                            self.depth, self.record_edge, self.record_level,
                            self.deep_trigger_button, self.deep_force_button):
                 widget.setEnabled(can_control)
+            self.env_preview.setEnabled(can_control)
+            self.deep_continuous.setEnabled(can_control)
+            self.cancel_button.setEnabled(self.record_armed)
             self.timebase.setEnabled(idle)
             self.edge.setEnabled(can_control and bool(self.trigger_mode.currentData()))
             self.level.setEnabled(self.edge.isEnabled())
@@ -647,9 +927,70 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.sync_display.setEnabled(not self.trigger_mode.currentData())
             self.save_screen_button.setEnabled(self.frame is not None)
             self.save_record_button.setEnabled(self.record is not None and idle)
+            self.export_view_button.setEnabled(self.record is not None and idle)
+            self.export_raw_button.setEnabled(self.record is not None and idle)
             self.probe_button.setEnabled(idle and controllable)
             self.command_text.setEnabled(idle and controllable and self.board_ready)
             self.measure_button.setEnabled(idle and controllable and self.board_ready)
+
+        # -- P1 包络预览 ------------------------------------------------------
+        def set_env_preview(self, enabled):
+            """用 STAT 的 env= 回填勾选（不触发 toggled，避免回环发命令）。"""
+            with QtCore.QSignalBlocker(self.env_preview):
+                self.env_preview.setChecked(bool(enabled))
+
+        def env_preview_toggled(self, checked):
+            self.settings.setValue("view/env_preview", bool(checked))
+            if self.record_state == "cancelled":
+                self.record_state = ""
+            if sim:
+                self.notice.setText("包络预览 · 约 %d fps" % ENV_FPS if checked
+                                    else "已关闭包络预览 · 恢复普通采样帧")
+                self.draw_scope()
+                return
+            if controllable and self.board_ready and self.workflow is None:
+                self.start(self.env_workflow(checked), "切换包络预览")
+
+        def env_workflow(self, enabled):
+            resume = self.running
+            yield self.stop_step()
+            yield Command(("ENV", 1 if enabled else 0))
+            yield Command(("FMT", 2))
+            if resume:
+                if self.trigger_mode.currentData():
+                    yield self.trigger_step()
+                yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+            self.notice.setText("包络预览 · 约 %d fps" % ENV_FPS if enabled
+                                else "已关闭包络预览 · 恢复普通采样帧")
+
+        # -- P4 取消武装 -------------------------------------------------------
+        def cancel_arming(self):
+            """中止「已武装且未 done」的触发记录：发 STOP，界面回空闲。
+
+            固件语义：STOP 只 ABORT 未 done 的武装，已冻结（done）的记录保留，
+            所以取消不会毁掉上一条记录。连续触发记录一并关掉，否则会马上重新武装。
+            """
+            if not self.record_armed:
+                return
+            self.record_armed = False
+            self.cancel_requested = True
+            if self.deep_continuous.isChecked():
+                self.deep_continuous.setChecked(False)
+            self.notice.setText("正在取消武装 · 发送 STOP 中止未完成的记录")
+            self.update_controls()
+
+        def abort_armed_on_close(self):
+            """关窗/切数据源时清理：只在 armed 且未 done 时发一次 STOP。"""
+            if not self.record_armed:
+                return
+            self.record_armed = False
+            self.cancel_requested = True
+            self.deep_continuous.setChecked(False)
+            try:
+                # 工作流可能还停在 STAT 轮询上，不会再被 tick 推进，所以直接发。
+                self.send("STOP")
+            except (ValueError, OSError):
+                pass
 
         def set_choice(self, widget, value):
             index = widget.findData(value)
@@ -673,6 +1014,12 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             try:
                 self.pending = next(self.workflow)
                 step = self.pending
+                if isinstance(step, Delay):
+                    self.delay_until = time.monotonic() + max(0.0, step.seconds)
+                    if step.status:
+                        self.notice.setText(step.status)
+                    self.update_controls()
+                    return
                 if step.status:
                     self.notice.setText(step.status)
                 self.deadline = time.monotonic() + step.timeout
@@ -680,6 +1027,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     self.fail("命令发送失败，请在设备诊断查看连接信息。")
             except StopIteration:
                 self.workflow = self.pending = None
+                self.recording = False
+                self.cancel_requested = False
                 self.progress.hide()
             except (ValueError, OSError) as exc:
                 self.fail(str(exc))
@@ -688,7 +1037,10 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
         def fail(self, detail):
             self.workflow = self.pending = None
             self.capture_live = False
+            self.recording = False
             self.record_bytes = None
+            self.record_armed = False
+            self.cancel_requested = False
             self.progress.hide()
             if self.action == "正在读取设备状态":
                 self.board_ready = False
@@ -707,17 +1059,28 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.start(self.probe_workflow(), "正在读取设备状态")
 
         def probe_workflow(self):
+            desired_env = self.settings.value("view/env_preview", True, bool)
             ver = Command(("VER",), reply="ver", timeout=55)
             yield ver
             self.version = ver.result
+            version = fw_version(self.version.get("fw"))
+            # 老固件（fw<1.15，没有 REC/DEEPWIN）直接走老 PRE+CAP 流程；连接时就判定，
+            # 免得用户点「触发记录」才看到 404/501。
+            self.record_legacy = bool(version) and version < (FW_REC_MAJOR, FW_REC_MINOR)
             pl = Command(("PLCHK",), reply="plchk")
             yield pl
             if pl.result.get("ok") != 1:
                 raise ValueError("固件已响应，采集逻辑自检未通过。")
             yield Command(("STAT",), reply="stat")
+            # 固件上电默认 ENV 0；P1 要求「默认开」，连接后按设置把 ENV 1 补发一次，
+            # 否则 STAT 回填会把用户的默认勾选悄悄关掉。
+            if desired_env and model.env == 0:
+                yield Command(("ENV", 1))
+                self.set_env_preview(True)
             self.board_ready = True
             self.connection_label.setText(f"● 板卡在线   {self.version.get('fw', '')} / {self.version.get('bit', '')}")
-            self.notice.setText("板卡已响应 · 点击运行开始采集")
+            legacy = " · 该固件无 REC/DEEPWIN，记录走老 PRE+CAP 流程" if self.record_legacy else ""
+            self.notice.setText("板卡已响应 · 点击运行开始采集" + legacy)
 
         def manual_command(self):
             parts = self.command_text.text().split()
@@ -736,6 +1099,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             yield self.stop_step()
             if self.trigger_mode.currentData():
                 yield Command(("TRG", 0))
+            if self.env_preview.isChecked():
+                # 板端 FFT/MEAS 需要普通采样帧：切过去之前先关包络预览（ENV 0）。
+                yield Command(("ENV", 0))
             step = Command((command,), reply=command.lower())
             yield step
             result = step.result
@@ -749,6 +1115,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if self.trigger_mode.currentData():
                 yield self.trigger_step()
             if resume:
+                if self.env_preview.isChecked():
+                    yield Command(("ENV", 1))
                 yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
             self.live_summary.setToolTip(reading)
             self.notice.setText(reading)
@@ -761,6 +1129,13 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if isinstance(state.get("lvl"), int):
                 with QtCore.QSignalBlocker(self.level):
                     self.level.setValue(state["lvl"])
+            if isinstance(state.get("env"), int):
+                # P1：以板子回读的 env= 为准回填勾选（否则勾选和板子实际状态会分叉）。
+                self.set_env_preview(bool(state["env"]))
+            if "rec" in state:
+                parsed = parse_rec_state(state.get("rec"))
+                if parsed is not None:
+                    self.rec_stat = parsed
             self.update_trigger_line()
             self.update_controls()
 
@@ -768,15 +1143,25 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if self.pending is not None:
                 if event.get("kind") == "err" and not self.pending.complete:
                     message = event.get("msg", "")
-                    detail = "触发超时，请检查输入信号、边沿和电平。" if "deep_timeout" in message else event["raw"]
-                    self.fail(detail)
-                elif (frame is None or not self.capture_live or self.pending.reply != "frame"
-                      or frame.get("is_pack12")):
+                    if (self.pending.words[0] == "REC" and self.pending.reply == "rec"
+                            and event.get("code") in (404, 501)):
+                        # 固件没有 DEEP_FEED 能力位（老位流）：REC 被拒。
+                        # 记下错误让工作流自己转老 PRE+CAP 流程，不能当致命错误。
+                        self.pending.error = event
+                        self.pending.complete = True
+                    else:
+                        detail = "触发超时，请检查输入信号、边沿和电平。" if "deep_timeout" in message else event["raw"]
+                        self.fail(detail)
+                elif (not isinstance(self.pending, Delay)
+                      and (frame is None or not self.capture_live or self.pending.reply != "frame"
+                           or frame.get("is_pack12"))):
                     self.pending.accept(frame, event)
             if frame is not None:
                 if replay:
                     self.replay_frames.append(frame)
-                if self.action != "深记录采集" or self.workflow is None:
+                receiving = (self.pending is not None
+                             and getattr(self.pending, "reply", "") in ("deep", "deep_env", "deepwin"))
+                if not receiving or self.workflow is None:
                     if self.running or self.capture_live:
                         self.frame = frame
                         self.frame_fs = model.fs if model.fs > 0 else args.fs
@@ -824,17 +1209,22 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.connection_label.setText("板卡连接中断" if not replay else "回放读取失败")
                 self.fail(source.error)
             elif self.pending:
-                if self.pending.complete:
+                if isinstance(self.pending, Delay):
+                    if time.monotonic() >= getattr(self, "delay_until", 0.0):
+                        self.advance()
+                elif self.pending.complete:
                     self.advance()
                 elif time.monotonic() > self.deadline:
                     self.fail("等待板卡回复超时。请检查连接和设备诊断。")
-                elif self.pending.reply in ("deep", "deep_env"):
+                elif self.pending.reply in ("deep", "deep_env", "deepwin"):
                     done = len(self.pending.received)
                     if done:
                         self.progress.setRange(0, self.pending.frames)
                         self.progress.setValue(done)
                         if self.pending.reply == "deep":
                             self.notice.setText(f"接收原始记录 · {done * RECORD_FRAME:,} 点")
+                        elif self.pending.reply == "deepwin":
+                            self.notice.setText(f"读取视口样点 · 已收 {done} 帧")
                 elif self.pending.words[0] == "PRE":
                     self.progress.setRange(0, self.pending.frames)
                     self.progress.setValue(len(self.pending.received))
@@ -916,6 +1306,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.notice.setText(self.run_status())
 
         def toggle_run(self):
+            if self.record_state == "cancelled":
+                self.record_state = ""
             if sim or replay or read_only:
                 self.running = not self.running
                 if replay:
@@ -948,7 +1340,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             yield self.stop_step()
             yield Command(("CH", self.channel.currentData()))
             yield from self.timing_steps()
-            yield Command(("ENV", 0))
+            yield Command(("ENV", 1 if self.env_preview.isChecked() else 0))
             yield Command(("FMT", 2))
             yield Command(("TRG", 0))
             if continuous and self.trigger_mode.currentData():
@@ -1127,17 +1519,30 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.curve.setData((np.arange(len(values)) - self.display_origin) / fs, calibrated)
             self.wave_fill.setVisible(bool(envelope))
             self.fit_amplitude(self.wave, calibrated, self.amplitude.currentData(), gain)
-            self.readings["频率"].setText(scope.fmt_si(hz) if hz else "—")
+            if envelope:
+                # 包络帧只有桶级 min/max：逐点统计（频率/平均值/RMS）不能从它算出来，
+                # 显示「—」而不是把桶级数值伪装成样点读数。
+                self.readings["频率"].setText("—")
+                self.readings["平均值"].setText("—")
+                self.readings["RMS"].setText("—")
+            else:
+                self.readings["频率"].setText(scope.fmt_si(hz) if hz else "—")
+                self.readings["平均值"].setText(self.format_amplitude(np.mean(calibrated), unit))
+                rms = float(np.sqrt(np.mean((calibrated - np.mean(calibrated)) ** 2)))
+                self.readings["RMS"].setText(self.format_amplitude(rms, unit))
             self.readings["峰峰值"].setText(self.format_amplitude(np.ptp(calibrated), unit))
-            self.readings["平均值"].setText("—" if envelope
-                                            else self.format_amplitude(np.mean(calibrated), unit))
             fs_note = "（模拟）" if sim else "（名义）" if model.fs_source == "nominal" else ""
             self.readings["采样率"].setText(scope.fmt_si(fs, "Sa/s") + fs_note)
             points = f"{len(values) // 2} 桶包络" if envelope else f"{len(values):,} 点"
             sync_text = ("\n显示同步 · 已对齐" if edge is not None else "\n显示同步 · 暂无稳定边沿") if sync else ""
-            self.live_summary.setText(f"CH {frame['ch']} · {points}" + sync_text
+            env_text = f"\n包络预览 · 约 {ENV_FPS} fps（桶级，平均值/RMS/频率显示「—」）" if envelope else ""
+            self.live_summary.setText(f"CH {frame['ch']} · {points}" + sync_text + env_text
                                       + ("\n当前帧带触发标志" if frame.get("is_trigger") else ""))
-            if read_only and self.running:
+            if (envelope and self.running and self.workflow is None
+                    and self.record_state != "cancelled"):
+                self.notice.setText(f"包络预览 · 约 {ENV_FPS} fps（平均值/RMS/频率显示「—」；"
+                                    "切频谱/测量前会自动发 ENV 0）")
+            elif read_only and self.running:
                 self.notice.setText("正在显示板卡波形")
             elif self.running and frame.get("is_trigger") and self.trigger_mode.currentData() and not self.workflow:
                 self.notice.setText("已触发 · 连续采集")
@@ -1185,8 +1590,29 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
 
         def toggle_fft(self, enabled):
             self.spectrum.setVisible(enabled)
-            if enabled:
+            if not enabled:
+                if self.fft_restore_env:
+                    self.fft_restore_env = False
+                    if controllable and self.board_ready and self.workflow is None:
+                        self.start(self.env_workflow(True), "恢复包络预览")
+                return
+            if controllable and self.board_ready and self.workflow is None and self.env_preview.isChecked():
+                # 板端 FFT 需要普通采样帧：先 STOP 并自动发 ENV 0，再恢复 PROD。
+                self.fft_restore_env = True
+                self.start(self.fft_workflow(), "正在关闭包络预览读取频谱")
+            else:
                 self.draw_fft()
+
+        def fft_workflow(self):
+            resume = self.running
+            yield self.stop_step()
+            yield Command(("ENV", 0))
+            yield Command(("FMT", 2))
+            if resume:
+                if self.trigger_mode.currentData():
+                    yield self.trigger_step()
+                yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+            self.notice.setText("已关闭包络预览（ENV 0）· 等待普通采样帧用于频谱")
 
         def draw_fft(self):
             if self.frame is None or self.frame.get("is_env") or len(self.frame["values"]) < 8:
@@ -1224,16 +1650,32 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             values = [source._sample(start + i * rate) for i in range(points)]
             self.demo_position += points * rate + 1
             self.frame_fs = args.fs // rate
-            self.frame = {"values": values, "is_trigger": triggered, "ch": self.channel.currentData(),
-                          "ns": len(values), "seq": source.seq, "is_env": False}
+            envelope = self.env_preview.isChecked()
+            if envelope:
+                # 模拟 ENV 1：板端把一帧压成桶级 min/max（这里 512 桶 = 1024 值），
+                # 帧率约 22 fps。和固件一样，包络帧不是逐点数据。
+                buckets = max(16, len(values) // 2)
+                group = max(1, len(values) // buckets)
+                pairs = []
+                for b in range(buckets):
+                    block = values[b * group:(b + 1) * group] or [values[-1]]
+                    pairs.extend((min(block), max(block)))
+                payload = pairs
+            else:
+                payload = values
+            self.frame = {"values": payload, "is_trigger": triggered, "ch": self.channel.currentData(),
+                          "ns": len(payload), "seq": source.seq, "is_env": envelope}
             source.seq += 1
             self.draw_scope()
 
         def capture_record(self, trigger):
             if sim:
                 self.demo_record(trigger)
+                return
+            if self.record_legacy:
+                self.start(self.legacy_record_workflow(trigger), "深记录采集（老固件流程）")
             else:
-                self.start(self.record_workflow(trigger), "深记录采集")
+                self.start(self.rec_workflow(trigger), "触发记录" if trigger else "立即记录")
 
         def record_settings(self, trigger):
             channel = self.channel.currentData()
@@ -1245,11 +1687,166 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     "display": {"unit": unit, "volts_per_code": gain, "zero_volts": zero,
                                 "calibrated": calibrated}}
 
-        def record_workflow(self, trigger):
+        # -- v1.15.0 触发前后回看：REC 武装 → STAT 轮询 → STOP → 包络 → DEEPWIN --
+        def rec_status_text(self, rec):
+            if rec.get("done"):
+                return "触发完成 · 正在冻结记录"
+            if rec.get("early"):
+                return "触发早于预热完成 · pre 段可能含旧数据（可重新武装）"
+            if rec.get("warm"):
+                return "已武装 · 预热中（保持连续预览）"
+            if rec.get("armed"):
+                return "已武装 · 等待触发（保持连续预览）"
+            return "已武装"
+
+        def rec_workflow(self, trigger):
             count = self.depth.currentData() // RECORD_FRAME
+            pre = count - 1
+            fs = model.fs if model.fs > 0 else args.fs
+            self.rec_trigger = trigger
+            self.recording = True
+            self.record_state = "arming"
+            self.record_armed = False
+            self.rec_stat = None
             self.progress.show()
             self.progress.setRange(0, 0)
-            self.notice.setText("正在配置深记录")
+            self.notice.setText("触发记录 · 正在配置")
+            yield self.stop_step()
+            yield Command(("CH", self.channel.currentData()))
+            yield from self.timing_steps()
+            yield Command(("TRG", 0))
+            yield Command(("ENV", 0))
+            yield Command(("FMT", 2))
+            if trigger:
+                yield Command(("LVL", self.record_level.value()))
+                yield Command(("TRG", 1, self.record_edge.currentData()))
+            words = ("REC", pre) + (("t",) if trigger else ())
+            reply = Command(words, reply="rec", timeout=10,
+                            status="正在武装触发记录（REC 非阻塞）")
+            yield reply
+            if reply.error is not None:
+                # 老位流没有 DEEP_FEED 能力位：REC 回 404/501。自动转老 PRE+CAP，
+                # 并将 record_legacy 置位，后续记录不再尝试 REC。
+                self.record_legacy = True
+                self.recording = False
+                self.progress.hide()
+                self.notice.setText("固件不支持 REC（%s %s）· 自动改用老 PRE+CAP 记录流程"
+                                    % (reply.error.get("code"), reply.error.get("msg", "")))
+                yield from self.legacy_record_workflow(trigger)
+                return
+            if reply.result.get("armed") not in (1, True):
+                raise ValueError("板卡未确认触发记录武装（REC 回复缺少 armed=1）")
+            self.record_armed = True
+            self.record_arm_count += 1
+            self.record_state = "warm"
+            # 记录期间保持连续预览（ENV 1：包络预览，约 22 fps）。
+            yield Command(("ENV", 1 if self.env_preview.isChecked() else 0))
+            yield Command(("FMT", 2))
+            if self.trigger_mode.currentData():
+                yield self.trigger_step()
+            yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+            self.notice.setText("已武装 · 预热中（保持连续预览，STAT 每 200 ms 轮询）")
+            polls = 0
+            cancelled = False
+            while True:
+                stat = Command(("STAT",), reply="stat", timeout=3)
+                yield stat
+                if self.cancel_requested:
+                    cancelled = True
+                    break
+                polls += 1
+                rec = self.rec_stat or parse_rec_state(stat.result.get("rec"))
+                if rec:
+                    self.record_state = "done" if rec.get("done") else "waiting"
+                    if rec.get("done"):
+                        self.record_early = bool(rec.get("early"))
+                        self.record_armed = False
+                        break
+                    self.notice.setText(self.rec_status_text(rec))
+                if polls > STAT_POLL_LIMIT:
+                    raise ValueError("触发记录等待超时（STAT 未报 done）")
+                yield Delay(STAT_POLL_S)
+                if self.cancel_requested:
+                    cancelled = True
+                    break
+            if cancelled:
+                # 取消武装：只发 STOP 中止未 done 的武装（固件保留已冻结记录），
+                # 然后恢复连续预览并回到空闲态；不取包络、不重武装。
+                self.cancel_requested = False
+                self.record_armed = False
+                self.recording = False
+                self.record_state = "cancelled"
+                self.progress.hide()
+                yield self.stop_step()
+                yield Command(("FMT", 2))
+                if self.env_preview.isChecked():
+                    yield Command(("ENV", 1))
+                if self.trigger_mode.currentData():
+                    yield self.trigger_step()
+                yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+                self.notice.setText("已取消武装 · 未完成的记录已中止（已冻结记录保留）")
+                return
+            # done 之后必须先 STOP 再取数：STOP 不会毁掉已冻结记录，但会中止
+            # 还没 done 的武装，并停掉 PROD 预览帧，避免和 CAP/DEEPWIN 帧交错。
+            yield self.stop_step()
+            self.record_state = "frozen"
+            self.notice.setText("触发完成 · 正在读取整段包络（1,024 桶）")
+            self.progress.setRange(0, 0)
+            yield Command(("FMT", 6))
+            env = Command(("CAP",), reply="deep_env", frames=2, timeout=12,
+                          status="正在读取整段包络")
+            yield env
+            frozen_n = env.result.get("n")
+            if not isinstance(frozen_n, int) or frozen_n < 2 * RECORD_FRAME:
+                raise ValueError("冻结记录的包络收尾信息无效")
+            captured = DeepRecord.from_envelope(
+                env.received, env.result, fs, self.channel.currentData(),
+                frozen_n - RECORD_FRAME if trigger else None,
+                early=self.record_early)
+            captured.settings = self.record_settings(trigger)
+            captured.settings.update(record_early=self.record_early)
+            captured.rec_ms = 0
+            captured.trig_ptr = (self.rec_stat or {}).get("trig") or 0
+            self.record = captured
+            self.draw_record()
+            self.progress.hide()
+            # 恢复连续预览（ENV 1 + PROD），记录页保持独立于示波器页。
+            yield Command(("FMT", 2))
+            if self.env_preview.isChecked():
+                yield Command(("ENV", 1))
+            yield Command(("LVL", self.level.value()))
+            yield self.trigger_step()
+            yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+            self.recording = False
+            self.record_state = "done"
+            early = " · 早于预热完成（pre 段可能含旧数据，可重新武装）" if captured.early else ""
+            self.notice.setText(f"记录完成 · {captured.n:,} 点 · 1,024 桶包络{early}")
+            self.after_record()
+
+        def after_record(self):
+            if self.deep_continuous.isChecked() and not self.closing:
+                self.window_timer.stop()
+                self.record_state = "rearming"
+                QtCore.QTimer.singleShot(400, self.rearm_record)
+            else:
+                self.window_timer.start(30)
+
+        def rearm_record(self):
+            if self.closed or self.closing or not self.deep_continuous.isChecked():
+                return
+            # 上一条记录/窗口取数还没结束就等下一拍，避免叠加两次武装。
+            if self.workflow is not None or self.recording or self.record_armed:
+                QtCore.QTimer.singleShot(200, self.rearm_record)
+                return
+            self.capture_record(self.rec_trigger)
+
+        def legacy_record_workflow(self, trigger):
+            count = self.depth.currentData() // RECORD_FRAME
+            self.recording = True
+            self.rec_trigger = trigger
+            self.progress.show()
+            self.progress.setRange(0, 0)
+            self.notice.setText("正在配置深记录（老 PRE+CAP 流程）")
             yield self.stop_step()
             yield Command(("CH", self.channel.currentData()))
             yield from self.timing_steps()
@@ -1293,22 +1890,224 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             yield Command(("FMT", 2))
             yield Command(("LVL", self.level.value()))
             yield self.trigger_step()
-            self.notice.setText("记录完成 · 1,024 / 1,024 桶与原始样点一致")
+            self.recording = False
+            self.record_state = "done"
+            self.notice.setText("记录完成（老 PRE+CAP 流程）· 1,024 / 1,024 桶与原始样点一致")
+
+        def raw_export_workflow(self, trigger, folder):
+            yield from self.legacy_record_workflow(trigger)
+            record = self.record
+            if record is None:
+                return
+            record.write(folder)
+            self.screenshot(folder / "waveform.png")
+            self.notice.setText(f"原始记录已导出（慢通道，约 23 s）· {folder}")
+
+        # -- 视口取窗（DEEPWIN）------------------------------------------------
+        def layer_text(self, record, first=None, last=None):
+            if record.samples:
+                return "样点级 · 整段原始记录（%d 点）" % record.n
+            group = max(1, record.n // BUCKETS)
+            if first is not None and last is not None:
+                window = record.window_for(first, last)
+                if window is not None:
+                    return (f"样点级 · 窗口 {window.start}–{window.end}（DEEPWIN {window.length} 点）；"
+                            f"底层为桶级包络（1 桶 = {group} 点）")
+            return f"桶级 · 1 桶 = {group} 点（拖动选区取回样点级窗口）"
+
+        def view_indices(self):
+            record = self.record
+            left, right = self.region.getRegion()
+            offset = record.trigger_index or 0
+            first = int(math.floor(left * record.fs + offset))
+            last = int(math.ceil(right * record.fs + offset)) + 1
+            first = max(0, min(record.n - 1, first))
+            last = max(first + 1, min(record.n, last))
+            return first, last
+
+        def fetch_window(self):
+            record = self.record
+            if record is None or record.samples:
+                return
+            if self.workflow is not None or self.record_armed or self.recording:
+                return
+            first, last = self.view_indices()
+            length = last - first
+            if length < DEEPWIN_MIN:
+                first = max(0, min(record.n - DEEPWIN_MIN, first - (DEEPWIN_MIN - length) // 2))
+                length = DEEPWIN_MIN
+            if length > DEEPWIN_MAX:
+                self.layer_label.setText(f"视口宽于 {DEEPWIN_MAX:,} 点 · 只显示桶级包络，请缩小区间取回样点")
+                return
+            if record.window_for(first, first + length) is not None:
+                self.layer_label.setText(self.layer_text(record, first, first + length))
+                return
+            if sim:
+                self.fill_demo_window(first, length)
+            else:
+                self.window_request = (first, length)
+                self.start(self.window_workflow(first, length), "读取视口样点")
+
+        def fill_demo_window(self, first, length):
+            record = self.record
+            samples = record.all_samples[first:first + length]
+            if not samples:
+                return
+            record.add_window(first, length, samples)
+            self.layer_label.setText(self.layer_text(record, first, first + length))
+            self.draw_record()
+
+        def window_workflow(self, start, length):
+            record = self.record
+            if record is None:
+                return
+            frames_needed = math.ceil(length / RECORD_FRAME)
+            resume = self.running
+            yield self.stop_step()
+            self.progress.show()
+            self.progress.setRange(0, frames_needed)
+            self.progress.setValue(0)
+            cmd = Command(("DEEPWIN", start, length), reply="deepwin", frames=frames_needed,
+                          timeout=8, status=f"读取视口样点 · {start}–{start + length}")
+            yield cmd
+            self.progress.hide()
+            if cmd.error is not None:
+                self.notice.setText("视口读取失败 · " + str(cmd.error.get("raw", cmd.error)))
+            else:
+                try:
+                    window = build_window(cmd.received, cmd.result, start, length)
+                except ValueError as exc:
+                    self.notice.setText("视口数据不完整 · " + str(exc))
+                else:
+                    if self.window_request == (start, length):
+                        record.add_window(start, length, window.samples, window.first_seq)
+                        self.layer_label.setText(self.layer_text(record, start, start + length))
+                        self.draw_record()
+                    else:
+                        # 响应已经过期（视口在等待期间又变了）：丢弃，不要污染缓存。
+                        self.log.appendPlainText("丢弃过期的 DEEPWIN 响应 %s" % ((start, length),))
+            yield Command(("FMT", 2))
+            if resume:
+                if self.env_preview.isChecked():
+                    yield Command(("ENV", 1))
+                if self.trigger_mode.currentData():
+                    yield self.trigger_step()
+                yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+            if self.window_request != (start, length):
+                self.window_timer.start(WINDOW_DEBOUNCE_MS)
 
         def demo_record(self, trigger):
+            if self.recording or self.record_armed:
+                return
+            if self.record_legacy:
+                self.demo_record_legacy(trigger)
+                return
             n = self.depth.currentData()
             rate, _ = sampling_plan(self.timebase.currentData(), args.fs)
             fs = args.fs // rate
             origin = n - RECORD_FRAME if trigger else 0
-            start = self.demo_crossing(self.record_level.value(), self.record_edge.currentData(), rate) if trigger else 0
+            start = (self.demo_crossing(self.record_level.value(), self.record_edge.currentData(), rate)
+                     if trigger else 0)
+            if start is None:
+                self.notice.setText("模拟触发超时 · 触发电平未被波形跨过")
+                return
+            self.rec_trigger = trigger
+            self.running = True
+            self.recording = True
+            self.record_armed = True
+            self.record_state = "warm"
+            self.record_arm_count += 1
+            self.record_early = bool(self.record_arm_count % 5 == 0)
+            self.notice.setText("已武装 · 预热中（保持连续预览）")
+            self.update_controls()
+
+            def warming():
+                if self.closed:
+                    return
+                if self.cancel_requested:
+                    self.demo_cancel_armed()
+                    return
+                self.notice.setText("已武装 · 等待触发（保持连续预览，STAT 每 200 ms 轮询）")
+
+            QtCore.QTimer.singleShot(90, warming)
+
+            def frozen():
+                if self.closed:
+                    return
+                if self.cancel_requested:
+                    self.demo_cancel_armed()
+                    return
+                samples = [source._sample(start + (i - origin) * rate) for i in range(n)]
+                result = DeepRecord([], fs, self.channel.currentData(),
+                                    origin if trigger else None, total=n, layer="envelope")
+                result.full = samples
+                result.settings = self.record_settings(trigger)
+                result.envelope_source = "模拟数据"
+                group = n // BUCKETS
+                for i in range(0, n, group):
+                    block = samples[i:i + group]
+                    result.minimum.append(min(block))
+                    result.maximum.append(max(block))
+                stream = bytearray(f"# STAT fs={fs}\n".encode("ascii"))
+                for i in range(0, n, RECORD_FRAME):
+                    stream.extend(protocol.encode_frame(samples[i:i + RECORD_FRAME],
+                                                        seq=i // RECORD_FRAME, ch=result.channel))
+                mode = "t" if trigger else "f"
+                stream.extend(f"# DEEP n={n} frames={n // RECORD_FRAME} trig=0 mode={mode}\n".encode("ascii"))
+                pairs = [value for pair in zip(result.minimum, result.maximum) for value in pair]
+                for i in range(2):
+                    data = pairs[i * RECORD_FRAME:(i + 1) * RECORD_FRAME]
+                    stream.extend(protocol.encode_frame(data, seq=n // RECORD_FRAME + i,
+                                                        ch=result.channel, env=True))
+                stream.extend(f"# DEEP_ENV buckets={BUCKETS} n={n} groups={group}\n".encode("ascii"))
+                result.raw = bytes(stream)
+                self.record = result
+                self.record_armed = False
+                self.record_state = "frozen"
+                self.notice.setText("触发完成 · 正在读取整段包络（1,024 桶）")
+                self.draw_record()
+                self.update_controls()
+                QtCore.QTimer.singleShot(120, done)
+
+            def done():
+                if self.closed:
+                    return
+                if self.cancel_requested:
+                    self.demo_cancel_armed()
+                    return
+                self.recording = False
+                self.record_state = "done"
+                early = " · 早于预热完成（pre 段可能含旧数据，可重新武装）" if self.record_early else ""
+                self.notice.setText(f"记录完成 · {n:,} 点 · 1,024 桶包络{early}")
+                self.update_controls()
+                self.after_record()
+
+            QtCore.QTimer.singleShot(220, frozen)
+
+        def demo_cancel_armed(self):
+            """模拟板取消武装：和真板一样回到空闲态并提示，不产生新记录。"""
+            self.cancel_requested = False
+            self.record_armed = False
+            self.recording = False
+            self.record_state = "cancelled"
+            self.progress.hide()
+            self.notice.setText("已取消武装 · 未完成的记录已中止（已冻结记录保留）")
+            self.update_controls()
+
+        def demo_record_legacy(self, trigger):
+            n = self.depth.currentData()
+            rate, _ = sampling_plan(self.timebase.currentData(), args.fs)
+            fs = args.fs // rate
+            origin = n - RECORD_FRAME if trigger else 0
+            start = (self.demo_crossing(self.record_level.value(), self.record_edge.currentData(), rate)
+                     if trigger else 0)
             if start is None:
                 self.notice.setText("模拟触发超时 · 触发电平未被波形跨过")
                 return
             self.running = False
+            self.recording = True
             self.update_controls()
-            self.notice.setText("正在生成模拟深记录")
-            self.deep_trigger_button.setEnabled(False)
-            self.deep_force_button.setEnabled(False)
+            self.notice.setText("老流程 · 正在生成模拟深记录（PRE+CAP）")
 
             def finish():
                 if self.closed:
@@ -1317,14 +2116,15 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 result = DeepRecord(samples, fs, self.channel.currentData(), origin if trigger else None)
                 result.settings = self.record_settings(trigger)
                 result.envelope_source = "模拟数据"
-                for i in range(0, n, n // BUCKETS):
-                    group = samples[i:i + n // BUCKETS]
-                    result.minimum.append(min(group))
-                    result.maximum.append(max(group))
+                group = n // BUCKETS
+                for i in range(0, n, group):
+                    block = samples[i:i + group]
+                    result.minimum.append(min(block))
+                    result.maximum.append(max(block))
                 stream = bytearray(f"# STAT fs={fs}\n".encode("ascii"))
                 for i in range(0, n, RECORD_FRAME):
-                    stream.extend(protocol.encode_frame(samples[i:i + RECORD_FRAME], seq=i // RECORD_FRAME,
-                                                        ch=result.channel))
+                    stream.extend(protocol.encode_frame(samples[i:i + RECORD_FRAME],
+                                                        seq=i // RECORD_FRAME, ch=result.channel))
                 mode = "t" if trigger else "f"
                 stream.extend(f"# DEEP n={n} frames={n // RECORD_FRAME} trig=0 mode={mode}\n".encode("ascii"))
                 pairs = [value for pair in zip(result.minimum, result.maximum) for value in pair]
@@ -1332,11 +2132,13 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     data = pairs[i * RECORD_FRAME:(i + 1) * RECORD_FRAME]
                     stream.extend(protocol.encode_frame(data, seq=n // RECORD_FRAME + i,
                                                         ch=result.channel, env=True))
-                stream.extend(f"# DEEP_ENV buckets={BUCKETS} n={n} groups={n // BUCKETS}\n".encode("ascii"))
+                stream.extend(f"# DEEP_ENV buckets={BUCKETS} n={n} groups={group}\n".encode("ascii"))
                 result.raw = bytes(stream)
                 self.record = result
+                self.recording = False
+                self.record_state = "done"
                 self.draw_record()
-                self.notice.setText("模拟记录完成 · 已生成原始波形和包络")
+                self.notice.setText("老流程 · 模拟记录完成 · 已生成原始波形和包络")
                 self.update_controls()
 
             QtCore.QTimer.singleShot(0, finish)
@@ -1375,15 +2177,27 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             record = self.record
             origin = record.trigger_index or 0
             fs = record.fs
-            x = (np.arange(len(record.samples)) - origin) / fs
             gain, zero, unit = self.active_units(record.channel)
-            y = np.asarray(record.samples) * gain + zero
             self.set_amplitude_label(self.detail, unit)
             self.set_amplitude_label(self.overview, unit)
-            self.detail_curve.setData(x, y)
+            left = (0 - origin) / fs
+            right = (max(0, record.n - 1) - origin) / fs
             new_record = getattr(self, "displayed_record", None) is not record
             self.displayed_record = record
-            left, right = float(x[0]), float(x[-1])
+            if record.minimum:
+                group = max(1, record.n // BUCKETS)
+                centers = (np.arange(BUCKETS) * group + (group - 1) / 2 - origin) / fs
+                lows = np.asarray(record.minimum) * gain + zero
+                highs = np.asarray(record.maximum) * gain + zero
+                self.overview_min.setData(centers, lows)
+                self.overview_max.setData(centers, highs)
+                fit_values = np.concatenate((lows, highs))
+            else:
+                x = (np.arange(record.n) - origin) / fs
+                y = np.asarray(record.samples) * gain + zero
+                self.overview_min.setData([], [])
+                self.overview_max.setData(x, y)
+                fit_values = y
             self.overview.setXRange(left, right, padding=0)
             self.region.setBounds((left, right))
             if new_record:
@@ -1392,24 +2206,21 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 else:
                     region = (max(left, -128 / fs), min(right, 128 / fs))
                 self.region.setRegion(region)
-            if record.minimum:
-                group = len(record.samples) // BUCKETS
-                centers = (np.arange(BUCKETS) * group + (group - 1) / 2 - origin) / fs
-                self.overview_min.setData(centers, np.asarray(record.minimum) * gain + zero)
-                self.overview_max.setData(centers, np.asarray(record.maximum) * gain + zero)
-            else:
-                self.overview_min.setData([], [])
-                self.overview_max.setData(x, y)
-            self.fit_amplitude(self.overview, y, scale=gain)
+            self.fit_amplitude(self.overview, fit_values, scale=gain)
             self.region.show()
             for marker in self.record_markers:
                 marker.setVisible(record.trigger_index is not None)
             self.region_changed()
             trigger = f"触发前 {origin:,} 点" if record.trigger_index is not None else "立即记录"
-            label = f" · {record.envelope_source} · 1,024 桶" if record.minimum else " · 原始记录"
+            label = (f" · {record.envelope_source} · 1,024 桶" if record.minimum
+                     else " · 原始记录")
             nominal = "（名义）" if record.settings.get("nominal_timebase") else ""
-            self.record_info.setText(f"CH {record.channel} · {len(y):,} 点 · {scope.fmt_si(fs, 'Sa/s')}"
-                                     f"{nominal} · {trigger}{label}")
+            windows = f" · 已取回 {len(record.windows)} 个样点窗口" if record.windows else ""
+            early = (" · early=1（触发早于预热完成，pre 段可能含旧数据，可重新武装）"
+                     if record.early else "")
+            self.record_info.setText(f"CH {record.channel} · {record.n:,} 点 · "
+                                     f"{scope.fmt_si(fs, 'Sa/s')}{nominal} · {trigger}{label}"
+                                     f"{windows}{early}")
 
         def region_changed(self):
             if self.record is None:
@@ -1419,13 +2230,50 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 return
             self.detail.setXRange(left, right, padding=0)
             record = self.record
-            offset = record.trigger_index or 0
-            first = max(0, math.floor(left * record.fs) + offset)
-            last = min(len(record.samples), max(first + 1, math.ceil(right * record.fs) + offset + 1))
+            origin = record.trigger_index or 0
             gain, zero, _ = self.active_units(record.channel)
-            selected = record.samples[first:last]
+            first, last = self.view_indices()
+            # 底层：桶级包络带（1,024 桶里落在视口内的部分）。
+            if record.minimum:
+                group = max(1, record.n // BUCKETS)
+                lo = max(0, first // group - 1)
+                hi = min(BUCKETS, (last + group - 1) // group + 1)
+                centers = (np.arange(lo, hi) * group + (group - 1) / 2 - origin) / record.fs
+                self.detail_band_min.setData(centers,
+                                             np.asarray(record.minimum[lo:hi]) * gain + zero)
+                self.detail_band_max.setData(centers,
+                                             np.asarray(record.maximum[lo:hi]) * gain + zero)
+                band_values = np.concatenate((np.asarray(record.minimum[lo:hi]) * gain + zero,
+                                              np.asarray(record.maximum[lo:hi]) * gain + zero))
+            else:
+                self.detail_band_min.setData([], [])
+                self.detail_band_max.setData([], [])
+                band_values = np.array([])
+            # 上层：样点级折线。优先整段原始记录，其次已取回的 DEEPWIN 窗口。
+            window = None
+            if record.samples:
+                selected = record.samples[first:last]
+                x = (np.arange(first, min(last, record.n)) - origin) / record.fs
+            else:
+                window = record.window_for(first, last)
+                if window is not None:
+                    selected = window.samples[first - window.start:last - window.start]
+                    x = (np.arange(first, last) - origin) / record.fs
+                else:
+                    selected = []
+                    x = []
             if selected:
-                self.fit_amplitude(self.detail, np.asarray(selected) * gain + zero, scale=gain)
+                y = np.asarray(selected) * gain + zero
+                self.detail_curve.setData(x, y)
+                self.layer_label.setText(self.layer_text(record, first, last))
+            else:
+                self.detail_curve.setData([], [])
+                self.layer_label.setText(self.layer_text(record, first, last))
+            fit = np.concatenate((band_values, np.asarray(selected) * gain + zero)) if selected else band_values
+            if len(fit):
+                self.fit_amplitude(self.detail, fit, scale=gain)
+            if not record.samples:
+                self.window_timer.start(WINDOW_DEBOUNCE_MS)
 
         def output_folder(self, title):
             base = QtWidgets.QFileDialog.getExistingDirectory(self, title, args.out_dir)
@@ -1454,6 +2302,48 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             except (OSError, ValueError) as exc:
                 self.notice.setText(f"保存失败 · {exc}")
 
+        def export_view(self):
+            if self.record is None:
+                return
+            try:
+                folder = self.output_folder("选择当前视口保存位置")
+                if folder is None:
+                    return
+                first, last = self.view_indices()
+                self.record.write_view(folder, first, last, self.layer_label.text())
+                self.screenshot(folder / "view.png")
+                self.notice.setText(f"当前视口已导出 · {first}–{last} 点 · {folder}")
+            except (OSError, ValueError) as exc:
+                self.notice.setText(f"导出失败 · {exc}")
+
+        def export_raw_record(self):
+            if self.record is None:
+                return
+            folder = self.output_folder("选择原始记录保存位置")
+            if folder is None:
+                return
+            if sim:
+                record = self.record
+                full = list(record.all_samples)
+                if not full:
+                    self.notice.setText("模拟记录没有完整样点可导出")
+                    return
+                export = DeepRecord(full, record.fs, record.channel, record.trigger_index)
+                export.total = record.n
+                export.minimum, export.maximum = list(record.minimum), list(record.maximum)
+                export.envelope_source = record.envelope_source
+                export.settings = dict(record.settings)
+                export.raw = record.raw
+                try:
+                    export.write(folder)
+                    self.screenshot(folder / "waveform.png")
+                    self.notice.setText(f"原始记录已导出（模拟，慢通道等价）· {folder}")
+                except (OSError, ValueError) as exc:
+                    self.notice.setText(f"导出失败 · {exc}")
+                return
+            self.start(self.raw_export_workflow(self.rec_trigger, folder),
+                       "读取并导出原始记录（慢，约 23 s）")
+
         def save_record(self):
             if self.record is None:
                 return
@@ -1479,6 +2369,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.start(self.stop_workflow(), "正在停止采集")
                 event.ignore()
                 return
+            # 关窗/切数据源：若还有「已武装且未 done」的触发记录，补发一次 STOP，
+            # 避免板子停在武装态；已冻结（done）的记录不会被 STOP 毁掉。
+            self.abort_armed_on_close()
             if not self.closed:
                 self.closed = True
                 self.timer.stop()

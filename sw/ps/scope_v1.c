@@ -292,6 +292,31 @@ static u32 g_period;    /* 4 B  采样节拍（idx64）：312=三通道 / 104=�
 static u32 g_pre;       /* 4 B  最近一次 `PRE n` 的 n（0..127，v1.3.0 起上界 127）：
                          *      FMT 4 深存储的预触发点数 = 1024×g_pre（一帧 = 1024 点）；
                          *      n=127 ⇒ pre=130048，+ post 1024 = 131072 = 整环 */
+/* --- 1.4c ★ v1.15.0：`REC` / `DEEPWIN` 的记录状态 ----------------------------
+ * 为什么这些状态必须活在命令之间：`REC` 默认**非阻塞**（武装完就返回），记录在
+ * 硬件里继续攒；之后 `STAT`（看进度）、`DEEPWIN`（按窗回读）、`STOP`（中止）
+ * 都要看到同一份状态。命名与 `STAT` 的 `rec=<armed>/<warm>/<done>/<early>/<trig>`
+ * 一一对应 —— 现场那几个数字就是这几个变量，不允许出现"STAT 一个说法、DEEPWIN
+ * 另一个说法"。
+ *   g_rec_armed 1 = 已武装、还没看到 done（REC 非阻塞返回后到 done 之前）；
+ *   g_rec_done  1 = 最近一次记录已冻结（DEEPWIN 可读）；新一次 REC 会清掉它；
+ *   g_rec_early 1 = 触发早于预热完成（pre 段可能含旧数据）—— 只对 mode=t 有意义；
+ *   g_rec_feed  1 = 这颗位流有 RTL_CAPS.bit2（DEEP_FEED）⇒ 采集期间不排空 FIFO；
+ *   g_rec_warm  1 = pre 历史已攒够（fallback 路径在 arm 前就攒够 ⇒ arm 即 1）；
+ *   g_rec_cnt   arm 那一刻的 idx40（warm/early 都以它为时间基，见 rec_poll_done）。
+ * ★ 为什么 warm/early 用 idx40 差分而不是 trig_ptr：`idx70` 只给出**低 16 位**
+ *   trig_ptr（满环 131072 会回绕），而 idx40 是 32 位真实转换计数 ⇒ 只有它能
+ *   无歧义地回答"从 arm 到现在进了多少个样本"。 */
+static u32 g_rec_armed;   /* 4 B */
+static u32 g_rec_done;    /* 4 B */
+static u32 g_rec_early;   /* 4 B */
+static u32 g_rec_feed;    /* 4 B  本次用的是不是 DEEP_FEED 解耦路径 */
+static u32 g_rec_warm;    /* 4 B */
+static u32 g_rec_pre;     /* 4 B */
+static u32 g_rec_n;       /* 4 B  pre + post */
+static u32 g_rec_mode;    /* 4 B  0=force(f) 1=等真硬件触发(t) */
+static u32 g_rec_cnt;     /* 4 B  arm 时的 idx40 */
+static u32 g_rec_trig_ctl;/* 4 B  t 模式收尾写回 TRIG_CTL 的那个字 */
 static u32 g_ns;        /* 4 B  每帧点数 16..1024（默认 1024） */
 static u32 g_ch;        /* 4 B  通道 0..2（默认 0） */
 static u32 g_lvl;       /* 4 B  触发电平 0..4095（默认 2048 = 半量程） */
@@ -636,7 +661,7 @@ static int parse_hex32(const char *s, u32 *out)
 /* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：这十项特征只服务 `FEATX` 命令（软核桥 v2.3），
  *   而 FEATX 依赖 RVLOAD 载入的内置镜像 —— 产品构建 RVLOAD 已 404，FEATX 必然
  *   501 ⇒ feat10() 与它的阈值常量一起裁掉（否则 -Wunused-function）。
- *   测试构建（-Host）不带 SCOPE_NO_FEATX，原样保留（FEATX 的 485 条判据依赖它）。 */
+ *   测试构建（-Host）不带 SCOPE_NO_FEATX，原样保留（FEATX 的判据依赖它；v1.15.0 起 host 总数 536）。 */
 #ifndef SCOPE_NO_FEATX
 #define FEAT_THR    2048U
 #define FEAT_LO     1536U
@@ -1325,6 +1350,24 @@ static u32 g_host_deep_present = 1U;
 static u32 g_host_rtl_caps;
 static u32 g_host_deep_trigopen;
 static u32 g_host_deep_force_writes;
+/* ★ v1.15.0：`REC` / `DEEPWIN` 的假硬件（DEEP_FEED 那条解耦路径）。
+ * 模型**不另立开关**：`feed` 由 `g_host_rtl_caps & RTL_CAP_DEEP_FEED` 现算 ——
+ * 否则会出现"caps 说没有 bit2、模型却按新路径跑"这种自相矛盾（判据就失去意义）。
+ *   feed=0：完全走老模型（force 立刻 done / done_after_ms 夹具），老 485 条不变。
+ *   feed=1：记录区由采样流**直接喂** ⇒ done 由"arm 之后又转了多少次转换"决定
+ *           （真 RTL 就是记录区收满 n 个样本才置 done）：
+ *     g_host_deep_feed_cnt      arm 那一刻的 idx40
+ *     g_host_deep_feed_done_at  从 arm 起再涨这么多次转换就 done
+ *                              （0xFFFFFFFF = 还在等 force/真触发）
+ *     g_host_deep_feed_trig_at  触发点相对 arm 的转换数（done 时写进 idx70）
+ *   ★ 真板的"转换"由采样器自己产生；host 没有时间基，所以判据要显式用
+ *     host_fifo_fill()/host_adc_convert() 推进 idx40（或让 done_after_ms 兜底）。
+ *   g_host_deep_feed_trig_fix：测试夹具。0xFFFFFFFF = "用 pre"（理想：预热完成后
+ *     才来沿）；给一个 < pre 的数就模拟"沿来得太早" ⇒ early=1。 */
+static u32 g_host_deep_feed_cnt;
+static u32 g_host_deep_feed_done_at;
+static u32 g_host_deep_feed_trig_at;
+static u32 g_host_deep_feed_trig_fix = 0xFFFFFFFFU;
 /* ★ v1.4.0（B1）：任务字邮箱的**记账**；v1.4.1 起它旁边的三个变量把"假分派器"
  * 真的建了出来 —— 因为固件现在会写任务字并**等** ACK，模型不给回应就只能测超时。
  *   g_host_rv_ack       idx80 的读回（PS 等的就是它：{task, epoch, busy/done}）
@@ -1368,6 +1411,13 @@ static u32 g_host_dp_scans;          /* 服务过几次（判据：seq 相同不
 static u32 host_dp_word(u32 k)
 {
     return ((k * 7U) & 0xFFFU) << SCOPE_ADC_SHIFT;
+}
+
+/* ★ v1.15.0：1 = 这颗**假**位流有 RTL_CAPS.bit2（DEEP_FEED）⇒ 深记录由采样流
+ * 直接喂（固件因此可以不排空 FIFO）。取 caps 现算，见 g_host_deep_feed_cnt 注释。 */
+static u32 host_deep_feed(void)
+{
+    return ((g_host_rtl_caps & RTL_CAP_DEEP_FEED) != 0U) ? 1U : 0U;
 }
 
 /* ★ v1.0.0 故障注入（A1/A5 的 host 判据用）：
@@ -2157,11 +2207,29 @@ static inline u32 mmio_rd(u32 idx)
         return 0U;                     /* 老位流：未译码的 idx 读回 0 */
     }
     if (idx == IDX_DEEP_CTL) {
+        /* ★ v1.15.0：feed 路径的 done 由"arm 之后又转了多少次转换"决定 ——
+         * 读口现算，所以 STAT / DEEPWIN / REC 阻塞版三个观察点看到的是同一个
+         * 事实（不靠谁先到）。`done_at == 0xFFFFFFFF` = 还在等 force/真触发。 */
+        if ((host_deep_feed() != 0U) && (g_host_deep_done == 0U)
+            && (g_host_deep_feed_done_at != 0xFFFFFFFFU)
+            && ((g_mm[IDX_ADC_CNT] - g_host_deep_feed_cnt)
+                >= g_host_deep_feed_done_at)) {
+            g_host_deep_done  = 1U;
+            g_host_deep_armed = 0U;
+            g_host_deep_trig  = (g_host_deep_feed_cnt
+                                 + g_host_deep_feed_trig_at) & 0xFFFFU;
+        }
         /* ★ v1.3.1：模拟"记录区收满才 done" —— force 之后过了 done_after_ms，
          * 这一次读就该看到 done 了（与真 RTL 的时序差一个读周期，判据不看那么细）。 */
         if ((g_host_deep_done_after_ms != 0U) && (g_host_deep_done == 0U)
             && (elapsed_ms(g_host_deep_force_ms) >= g_host_deep_done_after_ms)) {
             g_host_deep_done = 1U;
+            /* ★ v1.15.0：feed 路径这一档的 trig 也要补上（否则 DEEPWIN/STAT 的
+             * `trig=`/`rec=` 在"时间夹具"这条路上会读到上一份记录的值）。 */
+            if (host_deep_feed() != 0U) {
+                g_host_deep_trig = (g_host_deep_feed_cnt
+                                    + g_host_deep_feed_trig_at) & 0xFFFFU;
+            }
             /* ★ v1.3.2（A1）：触发模式下 done 就是"那个沿来了" ⇒ 同一拍把粘滞的
              * fired 置 1（真 RTL 里是 trigger_unit 干的）。建这个模型只为一件事：
              * 判"CAP t 收尾有没有把 fired 收回" —— 不收回的话，紧接着的 `PRE n`
@@ -2329,6 +2397,21 @@ static inline void mmio_wr(u32 idx, u32 v)
                 g_host_deep_done    = 0U;
                 g_host_deep_cfg_err = 0U;
                 g_host_deep_trig    = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+                /* ★ v1.15.0（feed 路径）：从 arm 起记 idx40，done 由"又转了多少次"
+                 * 决定（见读口）。t 模式还要先定"触发点相对 arm 的转换数"：
+                 * 夹具缺省 = pre（预热完成后才来沿的理想情况），给小数 = 沿来早了。 */
+                if (host_deep_feed() != 0U) {
+                    u32 trig = (g_host_deep_feed_trig_fix == 0xFFFFFFFFU)
+                             ? g_host_deep_pre : g_host_deep_feed_trig_fix;
+
+                    g_host_deep_feed_cnt     = g_mm[IDX_ADC_CNT];
+                    g_host_deep_feed_done_at = 0xFFFFFFFFU;   /* 等 force / 真触发 */
+                    g_host_deep_feed_trig_at = 0U;
+                    if (g_host_deep_trigopen != 0U) {
+                        g_host_deep_feed_trig_at = trig;
+                        g_host_deep_feed_done_at = trig + g_host_deep_post;
+                    }
+                }
                 /* ★ 触发模式（闸门已放开）：done 只能等**真沿**来 ⇒ 从 arm 起按
                  * done_after_ms 计时；done_after_ms == 0 就等于"永远不来沿"，
                  * 用来钉"没触发时固件必须到点退出并回 503，而不是干等/自己 force"。
@@ -2343,18 +2426,29 @@ static inline void mmio_wr(u32 idx, u32 v)
                 /* ★ 观测口：`CAP t` 必须一次都不写 FORCE，`CAP`（force 模式）必须写一次。
                  * 这一条就是"真的在等硬件触发"与"换了层皮还是 force"的分界线。 */
                 g_host_deep_force_writes++;
-                g_host_deep_trig     = g_mm[IDX_ADC_CNT] & 0xFFFFU;
-                g_host_deep_armed    = 0U;
                 g_host_deep_force_ms = g_ms;
-                /* ★ v1.3.1：done 何时来由夹具决定（0 = 立刻置，与以前一致）；
-                 * 读数时按 elapsed_ms(force_ms) 到点再置（见 IDX_DEEP_CTL 读口）。 */
-                g_host_deep_done = (g_host_deep_done_after_ms == 0U) ? 1U : 0U;
+                if (host_deep_feed() != 0U) {
+                    /* feed 路径：force = "现在就是触发点"，之后还要录 post 个样本
+                     * 才算收满（真 RTL 收满才置 done）⇒ 这里**不**立刻置 done，
+                     * 由读口按 idx40 差分判定。trig 位置 = arm 点（相对偏移 0）。 */
+                    g_host_deep_trig         = g_host_deep_feed_cnt & 0xFFFFU;
+                    g_host_deep_feed_trig_at = 0U;
+                    g_host_deep_feed_done_at = g_host_deep_post;
+                } else {
+                    g_host_deep_trig     = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+                    g_host_deep_armed    = 0U;
+                    /* ★ v1.3.1：done 何时来由夹具决定（0 = 立刻置，与以前一致）；
+                     * 读数时按 elapsed_ms(force_ms) 到点再置（见 IDX_DEEP_CTL 读口）。 */
+                    g_host_deep_done = (g_host_deep_done_after_ms == 0U) ? 1U : 0U;
+                }
             }
             if ((v & DEEP_CTL_ABORT) != 0U) {
                 g_host_deep_done    = 0U;
                 g_host_deep_armed   = 0U;
                 g_host_deep_depth   = 0U;
                 g_host_deep_cfg_err = 0U;
+                g_host_deep_feed_done_at = 0xFFFFFFFFU;
+                g_host_deep_feed_trig_at = 0U;
             }
             return;                        /* CTL 写没有"写什么读什么" */
         }
@@ -4916,7 +5010,7 @@ static u32 ets_eff_inc(void)
      *   （awg=0 外部信号）。返回 0 正是三个来源里的第 ③ 档"都没有"：
      *   ets_step_for_awg() 回落到 SCOPE_ETS_STEP、delta=step、align_p=1，与
      *   改造前"从没配过 AWG"的路径**逐位相同**。测试构建（-Host）不带这个宏，
-     *   仍然按影子算 —— ETS 的 485 条判据覆盖那条路。 */
+     *   仍然按影子算 —— ETS 的判据覆盖那条路（v1.15.0 起 host 总数 536）。 */
     return 0U;
 #endif /* SCOPE_NO_AWG */
 }
@@ -5498,8 +5592,18 @@ static int  rv_task_run(u32 task, u32 k_frames, u32 timeout_ms);
 /* v1.4.1（A.2）：STAT 的 `denv=` 头（none / img / dispatch）—— 定义在 §11.14
  * （rv_task_run 旁边），STAT 在 §11.7 之前就要用，所以先声明。 */
 static const char *deep_env_hdr(void);
+/* ★ v1.15.0：STAT 的 `rec=` 面要读 REC 的记录状态（§11.7d），先声明 ——
+ * 定义在 §11.7d，STAT（§11.3）在它前面。 */
+static void rec_poll_done(void);
+static u32  rec_warm_now(void);
 static int fn_pre(int argc, char **argv);
 static int fn_prod(int argc, char **argv);
+/* ---- 11.7d ★ v1.15.0：REC / DEEPWIN（深存储拆成"武装"与"按窗回读"两步）----
+ * 定义在 §11.7d（deep_capture / deep_env_capture 之后），这里先声明 —— 它们要
+ * 用 §11.7b 的 deep_timeout_ms / adc_prepare / fifo_drain，而那些都在前面
+ * 定义；放在命令表之前声明是为了让 CMDS[] 不必关心定义顺序。 */
+static int fn_rec(int argc, char **argv);
+static int fn_deepwin(int argc, char **argv);
 
 /* ---- 11.8 DAC / AWG ----------------------------------------------------- */
 /* ★ v1.12.0（T5 / SCOPE_NO_AWG）：冻结的 DAC/AWG 面在产品构建里不编（命令 404），
@@ -5537,18 +5641,23 @@ static int fn_featx(int argc, char **argv);
 #endif
 
 /* -----------------------------------------------------------------------------
- * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条**（docs/协议_v1.md
- * §2.4 / docs/SPEC_v2_增量.md §2/§5）。
+ * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条，v2.2 = 21 条，
+ * v1.15.0 = 23 条**（docs/协议_v1.md §2.5 / docs/SPEC_v2_增量.md §2/§5）。
  *   v2.0 加了 `MEAS`（窗内测量）与 `FFT`（帧内频谱），插在 `CAP` 后面 ——
  *   它俩和 `CAP` 一样是"取一帧然后做点事"，排在一起读 HELP 最顺；
  *   v2.1 加了 `BODE`（扫频），**追加在最后**（紧跟 `AWG`，因为它必须先有 AWG；
  *   也守住"只在末尾追加、v1/v2.0 的顺序一个都不动"）。
+ *   ★ v1.15.0 加了 `REC` / `DEEPWIN`，插在 `PRE`/`PROD` 之间 —— 理由是它们与
+ *     `PRE` 一样是"配置/武装深存储"，而后面 `PROD` 是连续出帧；既有条的**相对
+ *     顺序一个都没动**（只在中间插入，不比追加更破坏：HELP 是给人读的，把"武装"
+ *     和"连续出帧"分开更重要）。老脚本按名字发命令 ⇒ 插入对它们零影响。
  * v1 的 16 条**名字、顺序、参数个数、回包原文一个都没动**（除了 `LVL` 多了两个
  * 可省略的位置参数，见 §11.6 的 fn_lvl 注释）。
  * 仍然不允许出现：RVLOAD/FEATX（第二轮其他阶段）、THD/CAL/AUTOCAL/WIFI/SD*。
- * 条数口径：16 + MEAS + FFT + BODE = **19**；契约的 21 条还差 RVLOAD/FEATX 两条
- * （16+5=21，见 docs/SPEC_v2_增量.md §2 的标题）。门禁 diag/accept.py 的
- * CMD_COUNT 同值。
+ * 条数口径：16 + MEAS + FFT + BODE + RVLOAD + FEATX + REC + DEEPWIN = **23**；
+ *   产品极简构建（-ProdMin 摘 BODE/RVLOAD/FEATX）= **20 条**（AWG/DAC 保留）。
+ * 门禁 diag/accept.py 的 CMD_COUNT 由 lead 的发版收口统一改（本文件只保证
+ *   `ARRAY_LEN(CMDS)` 与 HELP 输出自洽）。
  * argc = 参数个数（不含命令名）；-1 = 变长（由 fn 自己校验）。
  * help = 一行 ASCII（走串口，不用中文，免得 PC 端编码猜错）。
  * -------------------------------------------------------------------------- */
@@ -5579,6 +5688,14 @@ static const struct cmd CMDS[] = {
     { "MEAS",  0, "measure min/max/vpp/mean of one frame",    fn_meas },
     { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
     { "PRE",   1, "<0..127> frames; 0 = wait trigger, one frame", fn_pre  },
+    /* ★ v1.15.0：第 22/23 条 —— 深存储拆成"武装/冻结"与"按窗回读"两步。
+     * 为什么不是把 `CAP` 扩参：`CAP` 的语义是"取一帧（或一段）然后**发出去**"，
+     * 而 REC 要的是"武装完立刻返回、之后按窗口读"（GUI 记录页边采边看）；
+     * 两者失败面/阻塞性完全不同，混进一个命令会让老脚本的 `CAP` 多出不确定行为。
+     * 为什么 DEEPWIN 紧跟在 REC 后面：读 HELP 时"先武装、再按窗读"最顺，
+     * 而且它们共用同一份记录状态（§1.4c）。 */
+    { "REC",  -1, "<0..127> [t] [w] arm deep record (t=real trigger, w=block)", fn_rec },
+    { "DEEPWIN", -1, "<start> <len 16..8192> read a window of the frozen record", fn_deepwin },
     { "PROD", -1, "<0|1|2> frames; 2 = trig + block gating",  fn_prod },
     /* ★ v1.12.0（T5）：冻结区命令在**产品极简构建**里整行不编（输入它们 = 404
      *   no_such_cmd，与 RVLOAD 在 v1.10.0 的处理同一种做法）；HELP 也随之只列
@@ -5731,8 +5848,10 @@ static int fn_stat(int argc, char **argv)
      * ★ v3.11（J1）：末尾再加 ` denv=<none|img>/<buckets>`（最坏 " denv=none/1024"
      *   = 15 B）⇒ 384 → 400（留够）。
      * ★ J2-B（2026-12-02）：末尾再加 ` bauto=<st>/<ndone>/<n>`（最坏
-     *   " bauto=31/255/256" = 17 B）⇒ 400 → 448。 */
-    char tail[448];
+     *   " bauto=31/255/256" = 17 B）⇒ 400 → 448。
+     * ★ v1.15.0：末尾再加 ` rec=<armed>/<warm>/<done>/<early>/<trig>`
+     *   （最坏 " rec=1/1/1/1/65535" = 18 B）⇒ 448 → 512（留够，不精打细算）。 */
+    char tail[512];
     char *p = tail;
 
     (void)argc;
@@ -5924,6 +6043,25 @@ static int fn_stat(int argc, char **argv)
         p = fmt_str(p, "/");
         p = fmt_num(p, mmio_rd(IDX_BODE_N) & 0x1FFU);
     }
+    /* ★ v1.15.0 尾字段（**整行最后**，前面所有字段名/顺序一个都不动）：
+     *   rec=<armed>/<warm>/<done>/<early>/<trig> —— `REC` 深记录的状态五元组，
+     *   五个面说的是**同一条记录的一生**（拆成五个 k=v 会把这一行再撑长 20 B，
+     *   而 PC 侧按 token 取再 split 足够）：
+     *     armed = 已武装、还没 done（REC 非阻塞返回后为 1）；
+     *     warm  = pre 历史已攒够（feed 路径现算 idx40 差分；fallback 路径 arm 即 1）；
+     *     done  = 记录已冻结 ⇒ `DEEPWIN` 可读；
+     *     early = 触发早于预热完成（pre 段可能含旧数据；只对 mode=t 有意义）；
+     *     trig  = idx70 trig_ptr 的低 16 位（与 CAP 回包 `trig=` 同口径，满环会回绕）。
+     * ★ 这里调 rec_poll_done()：它把"第一次看到 done"这件事锁存下来（early 的
+     *   基准是触发那一刻的 idx40，事后重算永远是 0）。STAT 因此**可能**在这一行
+     *   写回 TRIG_CTL 收闸门 —— 只发生在"t 模式记录刚 done"的那一次，且与
+     *   REC 阻塞版收尾写的是同一个字。 */
+    rec_poll_done();
+    p = fmt_str(p, " rec="); p = fmt_num(p, (g_rec_armed != 0U) ? 1U : 0U);
+    p = fmt_str(p, "/");     p = fmt_num(p, rec_warm_now());
+    p = fmt_str(p, "/");     p = fmt_num(p, (g_rec_done != 0U) ? 1U : 0U);
+    p = fmt_str(p, "/");     p = fmt_num(p, (g_rec_early != 0U) ? 1U : 0U);
+    p = fmt_str(p, "/");     p = fmt_num(p, mmio_rd(IDX_DEEP_ST) >> 16);
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -6093,7 +6231,7 @@ static int fn_env(int argc, char **argv)
 
 #ifdef SCOPE_NO_RVZ
     /* ★ v1.9.0（T2）：**产品构建**只保留包络（`FMT 6`）。`FMT 3`（RVZ）
-     *   从产品表面撤掉。测试构建不定义这个宏 ⇒ 485 条判据原样保留。
+     *   从产品表面撤掉。测试构建不定义这个宏 ⇒ 判据原样保留（v1.15.0 起 host 总数 536）。
      *   拒绝而不是静默回落：回落成 FMT 2 会让上位机以为压缩生效了。 */
     if ((is_fmt != 0) && (v == 3U)) {
         err_reply(ERR_NOT_IMPL,
@@ -7095,6 +7233,426 @@ static int deep_env_capture(void)
 }
 
 /* =============================================================================
+ * 11.7d ★ v1.15.0：`REC` / `DEEPWIN` —— 深存储拆成"武装/冻结"与"按窗回读"
+ * -----------------------------------------------------------------------------
+ * 要解决的事（GUI 记录页）：`FMT 4` + `CAP` 是**一次性**命令 —— 武装、等 done、
+ * 一口气回读 128 帧（≈23 s），中间既不能看、也不能只取一段。记录页要的是
+ *   ① `REC`：武装一次记录，**立刻返回**（默认非阻塞），采集在硬件里自己跑；
+ *   ② 期间 `STAT` 的 `rec=` 能看到 armed/warm/done/early/trig 的实时状态；
+ *   ③ done 之后 `DEEPWIN <start> <len>` 按窗口回读（≤8 帧），平移窗口反复读
+ *      —— 只传用户真正要看的那一段。
+ *
+ * 两条路径（由 `RTL_CAPS.bit2 = DEEP_FEED` 决定，见 scope_v1.h）：
+ *   feed=1（core_v21 及以后）：记录区由采样流直接喂 ⇒ **采集期间一个 FIFO 样本
+ *     都不排空**（跳过 pre 排空与等 done 的 drain 循环）。非阻塞可用。
+ *   feed=0（core_v20 及以前）：深存储写使能仍跟 FIFO 的 `!full` 走 ⇒ FIFO 满了
+ *     记录就停写、done 永远不来。所以：
+ *       · `REC` 不带 `w`：501 not_impl (nonblocking arm needs core_v21)
+ *       · `REC ... w`：退回"边排空边等"（同 `CAP t` 的采集段，只是不发帧）
+ *
+ * 记录参数（与 FMT 4 逐字同口径）：pre = 1024×n（n=0 兜底 1 帧），post = 1024，
+ *   n_total = pre + post = 1024×(n+1)。
+ *
+ * 触发（`t`）：前置条件与 `CAP t` 一字不差 —— `RTL_CAPS.bit0`（闸门）+ `TRG 1`；
+ *   不满足分别 501 / 400，**绝不**悄悄退回 force。`REC`（不带 t）= force。
+ *
+ * warm / early 的口径（**STAT 与阻塞版回包必须一致**，所以集中在 rec_poll_done）：
+ *   · warm  = pre 历史攒够了。feed 路径用 `idx40 - arm 时的 idx40 >= pre` 算
+ *             （32 位真实转换计数，没有回绕歧义）；fallback 路径在 arm 之前就排够了
+ *             pre ⇒ arm 即 warm。
+ *   · early = 触发早于预热完成（pre 段可能含旧数据）。只有 mode=t 有意义：
+ *             done 时若"从 arm 起只进了不到 n_total 个样本"，说明触发/冻结发生在
+ *             预热完成之前 ⇒ early=1。force 模式恒 0（冻结时刻是软件定的）。
+ *   ★ 两者都只在**第一次**看到 done 时锁存：early 描述"触发那一刻"，事后
+ *     idx40 只会越涨越大，重算就永远变成 0。
+ *
+ * 收尾（阻塞版）：`# REC armed=0 pre=<pre> post=1024 mode=<t|f> done=1 n=<n>
+ *   frames=<n/1024> trig=<trig_ptr> ms=<elapsed> early=<0|1>`
+ * 非阻塞：`# REC armed=1 pre=<pre> post=1024 mode=<t|f> done=0 trig=0`（不发帧）。
+ *
+ * 失败面（沿用本仓口径，不新增错误码）：
+ *   501  idx66/67 未译码 / `t` 但没有 RTL_CAPS.bit0 / 非阻塞但没有 DEEP_FEED
+ *   400  参数域错 / `t` 但没有 TRG 1
+ *   405  参数个数错
+ *   500  cfg_err（pre+post 被钳位）
+ *   503  `rec_timeout`（等 done 超时，上限随 n 缩放）/ `deep_short`（fallback 预触发没攒够）
+ *
+ * ★ 已知的硬件假设（上板要由 lead 复核，写在这里避免"静默错帧"）：
+ *   feed 路径的 `REC`（不带 t）写 `DEEP_CTL.ARM` 后立刻写 `FORCE` —— 即"冻结
+ *   时刻由软件定"，与 `CAP`（FMT 4）的 force 语义逐字相同。`early` 在 force 模式
+ *   恒 0（不把"软件立即冻结"误报成"触发早于预热"）。
+ * ========================================================================== */
+
+/* pre = 1024×n；n=0 兜底 1 帧（与 CAP 的 `(g_pre ? g_pre : 1)` 同一句实话：
+ * "0 个历史"对记录没有意义，最小历史仍是一帧）。 */
+static u32 rec_pre_of(u32 n)
+{
+    return SCOPE_NS_MAX * ((n != 0U) ? n : 1U);
+}
+
+/* 一旦硬件 done 就**锁存**记录状态。三个调用者（REC 阻塞版 / STAT / DEEPWIN）
+ * 共用它：非阻塞 REC 之后，第一个看到 done 的可能是 STAT 也可能是 DEEPWIN；
+ * 三处各写一份的话，early 的计算基准（idx40 差分）会在不同时刻被读，
+ * 同一个记录在不同命令里报出不同的数 —— 现场"STAT 说 early=0、回包说 early=1"
+ * 就是这种病。 */
+static void rec_poll_done(void)
+{
+    u32 st, d;
+
+    if (g_rec_armed == 0U) { return; }
+    st = mmio_rd(IDX_DEEP_CTL);
+    if ((st & DEEP_RD_DONE) == 0U) { return; }
+    g_rec_armed = 0U;
+    g_rec_done  = 1U;
+    if (g_rec_feed != 0U) {
+        d = mmio_rd(IDX_ADC_CNT) - g_rec_cnt;
+        g_rec_early = ((g_rec_mode != 0U) && (d < g_rec_n)) ? 1U : 0U;
+        g_rec_warm  = (g_rec_early == 0U) ? 1U : 0U;
+    } else {
+        g_rec_early = 0U;
+        g_rec_warm  = 1U;      /* fallback 在 arm 之前就排够 pre 了 */
+    }
+    if (g_rec_mode != 0U) {
+        /* t 模式：闸门用完收回 + 粘滞 fired 收回（记录区和 done 都保住，
+         * DEEPWIN 还要读）。不收回 ⇒ 紧接着的 `PRE n` 会不等下一次触发就开写，
+         * 那正是 A1 修掉的"只在跑过 CAP t 之后才出现的怪行为"。
+         * 写 idx65=0 只清 bit3 电平，不 arm/abort（见头文件 DEEP_CTL 段）。 */
+        mmio_wr(IDX_DEEP_CTL, 0U);
+        mmio_wr(IDX_TRIG_CTL, g_rec_trig_ctl);
+    }
+}
+
+/* STAT 的 warm 面：feed 路径是**活的**（边采边长），所以每次 STAT 现算；
+ * fallback 路径与 done 之后都用锁存值。 */
+static u32 rec_warm_now(void)
+{
+    if ((g_rec_armed != 0U) && (g_rec_feed != 0U)) {
+        return (((mmio_rd(IDX_ADC_CNT) - g_rec_cnt) >= g_rec_pre) ? 1U : 0U);
+    }
+    return g_rec_warm;
+}
+
+/* REC 的前半段（两条路径共用）：探针 → 触发前置 → 采集引擎就绪 → 状态登记。
+ * 返回 0 = 可以继续 arm；非 0 = 已经 err_reply 过，调用者直接 return。 */
+static int rec_setup(u32 pre, u32 mode, u32 feed)
+{
+    u32 post = SCOPE_REC_POST;
+    u32 trig_ctl;
+
+    /* 探针：写 idx66/67 再读回（老位流没译码这段会回 0）⇒ 501（不是 500：
+     * 命令没错，是这颗位流没有 W4 寄存器面，与 FMT 4 的探针同一条纪律）。 */
+    mmio_wr(IDX_DEEP_PRE, pre);
+    mmio_wr(IDX_DEEP_POST, post);
+    if ((mmio_rd(IDX_DEEP_PRE) != pre) || (mmio_rd(IDX_DEEP_POST) != post)) {
+        err_reply(ERR_NOT_IMPL, "not_impl (DEEP_PRE/DEEP_POST not decoded)");
+        return ERR_NOT_IMPL;
+    }
+    if (mode != 0U) {
+        if ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_TRIGOPEN) == 0U) {
+            err_reply(ERR_NOT_IMPL, "not_impl (REC t needs RTL_CAPS.bit0)");
+            return ERR_NOT_IMPL;
+        }
+        if (g_trg_en == 0U) {
+            err_reply(ERR_BAD_ARG, "bad_arg (REC t needs TRG 1)");
+            return ERR_BAD_ARG;
+        }
+    }
+    blk_off();                 /* 一次性记录：退出块模式（与 CAP 同一纪律） */
+    mmio_wr(IDX_GCTL, GCTL_RUN);
+    g_run = 1U;
+    adc_prepare();
+    /* 清 fired 的那一笔：deep_mem 只取 trig_fired 的**上升沿**，不清就会
+     * "arm 之后没有新沿"（CAP 的头注释 §11.7b ② 记过这个坑）。 */
+    trig_ctl = TRIG_CLR | ((g_trg_en != 0U) ? TRIG_EN : 0U)
+             | (((u32)g_trg_edge & 0x3U) << 2);
+    mmio_wr(IDX_TRIG_CTL, trig_ctl);
+
+    g_rec_pre      = pre;
+    g_rec_n        = pre + post;
+    g_rec_mode     = mode;
+    g_rec_feed     = feed;
+    g_rec_trig_ctl = trig_ctl;
+    g_rec_early    = 0U;
+    g_rec_warm     = (feed != 0U) ? 0U : 1U;
+    g_rec_cnt      = mmio_rd(IDX_ADC_CNT);
+    g_rec_done     = 0U;       /* 新的一次记录 ⇒ 上一份冻结记录作废 */
+    g_rec_armed    = 1U;
+    return 0;
+}
+
+/* REC 的后半段：真正写 DEEP_CTL 的 arm（+force/闸门）。
+ * 两条路在这里分岔的只有"有没有提前排空 pre"，arm 本身逐字相同 —— 少一处特例
+ * 就少一个现场差异。 */
+static void rec_do_arm(u32 mode)
+{
+    if (mode == 0U) {
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM);
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_FORCE);
+    } else {
+        /* arm 与放闸门必须**同一个字**写（bit0|bit3）：分开写的话中间那一拍
+         * 闸门会被 arm 的整字写清掉，触发之后的 post 段又断流（CAP t 的坑）。 */
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM | DEEP_CTL_TRIGOPEN);
+    }
+}
+
+/* 等 done（阻塞版共用）。drain=1 = 老路径"边排空边等"；drain=0 = feed 路径
+ * 完全不碰 FIFO。
+ * ★ 等待期间必须持续喂狗（满环 n 的上限≈2.8 s > 2 s 的私有看门狗）且
+ *   tick_poll()，与 deep_capture 的循环同一个写法。 */
+static int rec_wait_done(u32 drain, u32 t0, u32 to_ms)
+{
+    for (;;) {
+        u32 guard = 0U;
+        u32 st, waited;
+
+        st = mmio_rd(IDX_DEEP_CTL);
+        if ((st & DEEP_RD_CFGERR) != 0U) {
+            mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+            g_rec_armed = 0U;
+            g_rec_done  = 0U;
+            err_reply(ERR_HW, "hw_fail (deep cfg_err: pre+post > 131072)");
+            return ERR_HW;
+        }
+        rec_poll_done();
+        if (g_rec_armed == 0U) { return 0; }
+        if (drain != 0U) {
+            while (((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) != 0U) && (guard < 4096U)) {
+                (void)mmio_rd(IDX_ADC_DATA);
+                mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));
+                guard++;
+            }
+        }
+        waited = elapsed_ms(t0);
+        if (waited > to_ms) {
+            char mbuf[96];
+            char *mp = mbuf;
+
+            mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+            g_rec_armed = 0U;
+            g_rec_done  = 0U;
+            /* 两种超时文案分开（与 CAP t 一致）：没沿 ⇒ 查信号源/TRG；
+             * 沿来了但没录满 ⇒ 查排空/n/fs。 */
+            mp = fmt_str(mp, "rec_timeout (");
+            if ((g_rec_mode != 0U)
+                && ((mmio_rd(IDX_TRIG_ST) & TRIG_ST_FIRED) == 0U)) {
+                mp = fmt_str(mp, "no trigger in ");
+            } else {
+                mp = fmt_str(mp, "no done in ");
+            }
+            mp = fmt_num(mp, waited);
+            mp = fmt_str(mp, " ms, n=");
+            mp = fmt_num(mp, g_rec_n);
+            *mp = '\0';
+            err_reply(ERR_TIMEOUT, mbuf);
+            return ERR_TIMEOUT;
+        }
+        wdt_feed();
+        tick_poll();
+    }
+}
+
+static int fn_rec(int argc, char **argv)
+{
+    u32 n = 0U, mode = 0U, block = 0U, pre, feed, i, t0, to_ms;
+    int rc;
+
+    if (argc < 2) {
+        err_reply(ERR_ARITY, "bad_arity (REC <0..127> [t] [w])");
+        return ERR_ARITY;
+    }
+    if ((parse_u32(argv[1], &n) != 0) || (n > SCOPE_REC_PRE_FRAMES)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (REC 0..127)");
+        return ERR_BAD_ARG;
+    }
+    if (argc > 4) {
+        err_reply(ERR_ARITY, "bad_arity (REC <0..127> [t] [w])");
+        return ERR_ARITY;
+    }
+    for (i = 2U; i < (u32)argc; i++) {
+        if ((argv[i][0] == 't') || (argv[i][0] == 'T'))       { mode  = 1U; }
+        else if ((argv[i][0] == 'w') || (argv[i][0] == 'W'))  { block = 1U; }
+        else {
+            err_reply(ERR_BAD_ARG, "bad_arg (REC [t] [w])");
+            return ERR_BAD_ARG;
+        }
+    }
+    pre  = rec_pre_of(n);
+    feed = ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_DEEP_FEED) != 0U) ? 1U : 0U;
+    /* 老位流（core_v20 及以前）没有 DEEP_FEED ⇒ 记录区还得靠固件排空才继续写，
+     * 非阻塞武装没有意义（没人排空 ⇒ done 永远不来）。明确 501，**不许**
+     * "武装完先回 armed=1 再说" —— PC 侧会一直等一个永远不来的 done。
+     * 文案是契约的一部分（GUI 按 not_impl 分类）。 */
+    if ((feed == 0U) && (block == 0U)) {
+        err_reply(ERR_NOT_IMPL, "not_impl (nonblocking arm needs core_v21)");
+        return ERR_NOT_IMPL;
+    }
+
+    t0 = g_ms;
+    rc = rec_setup(pre, mode, feed);
+    if (rc != 0) { return rc; }
+    to_ms = deep_timeout_ms(g_rec_n)
+          + ((mode != 0U) ? (u32)SCOPE_DEEP_TRIGWAIT_MS : 0U);
+
+    if (feed == 0U) {
+        /* ---- 老路径：边排空边等（= CAP t 的采集段，只是不发帧）---- */
+        u32 left = pre;
+        u32 got_total = 0U;
+
+#ifdef SCOPE_HOST_TEST
+        host_frame_arm();   /* 假模型没有时间基：pre 超过 FIFO 深度时靠回放续帧 */
+#endif
+        fifo_flush_stale();
+        while (left != 0U) {
+            u32 chunk = (left > SCOPE_NS_MAX) ? (u32)SCOPE_NS_MAX : left;
+            u32 got   = fifo_drain(chunk, g_samp);
+
+            got_total += got;
+            left      -= got;
+            if (got < chunk) {
+                char mbuf[80];
+                char *mp = mbuf;
+
+                /* 与 deep_capture 同一条纪律：短了就是错，**不许**继续 arm 回成功
+                 * （回读出来会是"没录满的一段"，PC 侧却当成 pre 个历史）。 */
+                mp = fmt_str(mp, "deep_short (pre-trigger underrun) pre_have=");
+                mp = fmt_num(mp, got_total);
+                mp = fmt_str(mp, " want=");
+                mp = fmt_num(mp, pre);
+                *mp = '\0';
+                mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+                g_rec_armed = 0U;
+                g_rec_done  = 0U;
+                err_reply(ERR_TIMEOUT, mbuf);
+                return ERR_TIMEOUT;
+            }
+        }
+        rec_do_arm(mode);
+        rc = rec_wait_done(1U, t0, to_ms);
+        if (rc != 0) { return rc; }
+    } else {
+        /* ---- feed 路径：武装即返回（采集期间一个 FIFO 样本都不排空）---- */
+        rec_do_arm(mode);
+        if (block == 0U) {
+            /* 非阻塞：不发帧、不碰 FIFO，回 armed=1 让 PC 去轮询 STAT。trig=0 是
+             * 契约：此刻还没有冻结，`idx70` 里那份是上一份记录的 trig_ptr。 */
+            uart_puts("# REC armed=1 pre=");
+            uart_put_u32(g_rec_pre);
+            uart_puts(" post=");
+            uart_put_u32(SCOPE_REC_POST);
+            uart_puts(" mode=");
+            uart_putc((mode != 0U) ? 't' : 'f');
+            uart_puts(" done=0 trig=0");
+            uart_nl();
+            return 0;
+        }
+        rc = rec_wait_done(0U, t0, to_ms);
+        if (rc != 0) { return rc; }
+    }
+
+    /* ---- 阻塞版收尾行（armed=0 开头，与契约逐字一致）---- */
+    uart_puts("# REC armed=0 pre=");
+    uart_put_u32(g_rec_pre);
+    uart_puts(" post=");
+    uart_put_u32(SCOPE_REC_POST);
+    uart_puts(" mode=");
+    uart_putc((mode != 0U) ? 't' : 'f');
+    uart_puts(" done=1 n=");
+    uart_put_u32(g_rec_n);
+    uart_puts(" frames=");
+    uart_put_u32(g_rec_n / SCOPE_NS_MAX);
+    uart_puts(" trig=");
+    uart_put_u32(mmio_rd(IDX_DEEP_ST) >> 16);
+    uart_puts(" ms=");
+    uart_put_u32(elapsed_ms(t0));
+    uart_puts(" early=");
+    uart_put_u32(g_rec_early);
+    uart_nl();
+    return 0;
+}
+
+static int fn_deepwin(int argc, char **argv)
+{
+    u32 start = 0U, len = 0U, probe, st, depth, n, frames, f, j, k, w, base, ns;
+    u32 first_seq;
+
+    if (argc != 3) {
+        err_reply(ERR_ARITY, "bad_arity (DEEPWIN <start> <len>)");
+        return ERR_ARITY;
+    }
+    if ((parse_u32(argv[1], &start) != 0) || (parse_u32(argv[2], &len) != 0)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (DEEPWIN <start> <len 16..8192>)");
+        return ERR_BAD_ARG;
+    }
+    if ((len < SCOPE_DEEPWIN_LEN_MIN) || (len > SCOPE_DEEPWIN_LEN_MAX)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (DEEPWIN len 16..8192)");
+        return ERR_BAD_ARG;
+    }
+    /* 探针（**先于** done 判定）：老位流（core_v20 及以前）没译码 idx68 ⇒ 写进去
+     * 读回 0 ⇒ 501。为什么探针值要 `| 1`：写 0 的话老位流读回 0 也会"相等"，
+     * 探针就白做了（`start ^ 0x0A5A0` 恰好可能为 0）。 */
+    probe = (start ^ 0x0A5A0U) | 1U;
+    mmio_wr(IDX_DEEP_ADDR, probe);
+    if ((mmio_rd(IDX_DEEP_ADDR) & 0x1FFFFU) != probe) {
+        err_reply(ERR_NOT_IMPL, "not_impl (DEEP_ADDR not decoded)");
+        return ERR_NOT_IMPL;
+    }
+    st = mmio_rd(IDX_DEEP_CTL);
+    if ((st & DEEP_RD_DONE) == 0U) {
+        err_reply(ERR_HW, "hw_fail (no frozen record: REC first)");
+        return ERR_HW;
+    }
+    if ((st & DEEP_RD_CFGERR) != 0U) {
+        err_reply(ERR_HW, "hw_fail (record cfg_err: pre+post > 131072)");
+        return ERR_HW;
+    }
+    /* n 从 idx70 depth 反推（0 = 满环 131072，17 位字段回绕；与 FMT 6 同一句）。 */
+    depth = mmio_rd(IDX_DEEP_ST) & 0xFFFFU;
+    n = (depth == 0U) ? (u32)SCOPE_DEEP_DEPTH : depth;
+    if (start >= n) {
+        err_reply(ERR_BAD_ARG, "bad_arg (DEEPWIN start >= n)");
+        return ERR_BAD_ARG;
+    }
+    if (len > (n - start)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (DEEPWIN start+len > n)");
+        return ERR_BAD_ARG;
+    }
+    frames = (len + SCOPE_NS_MAX - 1U) / SCOPE_NS_MAX;
+    /* 帧体 = FMT 1 的二进制 LE16（与 deep_capture 回读同一口径：右移 4 位），
+     * 所以 PC 侧的 protocol.decode_frame 一行都不用改。 */
+    g_fmt_eff = 1U;
+    first_seq = g_seq;
+    for (f = 0U; f < frames; f++) {
+        base = start + (f * SCOPE_NS_MAX);
+        ns = len - (f * SCOPE_NS_MAX);
+        if (ns > SCOPE_NS_MAX) { ns = SCOPE_NS_MAX; }
+        for (j = 0U; j < ns; j++) {
+            k = base + j;
+            mmio_wr(IDX_DEEP_ADDR, k);          /* 写地址那一拍 mem[k] 进读寄存器 */
+            w = mmio_rd(IDX_DEEP_DATA);
+            g_samp[j] = (u16)((w >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
+        }
+        wdt_feed();           /* 8 帧 ≈ 1.4 s，长发送期间喂狗 */
+        tick_poll();
+        frame_bin_samples(ns, 0U);
+        g_seq++;
+    }
+    /* 收尾行：`start/len/n/frames` 是这次窗口的**参数与结果**，`first_seq` 是
+     * 第一帧的 seq（PC 侧拿它对齐帧流；没有它就要从二进制头里逐帧解）。 */
+    uart_puts("# DEEPWIN start=");
+    uart_put_u32(start);
+    uart_puts(" len=");
+    uart_put_u32(len);
+    uart_puts(" n=");
+    uart_put_u32(n);
+    uart_puts(" frames=");
+    uart_put_u32(frames);
+    uart_puts(" first_seq=");
+    uart_put_u32(first_seq);
+    uart_nl();
+    return 0;
+}
+
+/* =============================================================================
  * 11.7c ★ v3.5（W5A）：`FMT 5` + `CAP` = ETS 放大视图（256 相位步 × 4 个采样间隔）
  * -----------------------------------------------------------------------------
  * 要解决的事：116,425 Sa/s 的一帧（1024 点 = 8.8 ms）里，29,106 Hz 的自产信号
@@ -7534,6 +8092,24 @@ static int fn_prod(int argc, char **argv)
         g_run  = 0U;
         blk_off();                        /* STOP：块门控回 0 */
         mmio_wr(IDX_GCTL, GCTL_STOP);
+        /* ★ v1.15.0：`STOP` 也是 `REC` 的**中止**口 —— 已武装、还没 done 时写
+         * `DEEP_CTL.ABORT` 把这次武装收掉（否则记录区会一直录、随后 `DEEPWIN`
+         * 还可能读到一份"用户以为已经取消了"的记录）。
+         * ★ 判"done 没有"必须**现读硬件**（rec_poll_done）：非阻塞 REC 之后固件
+         *   可能还没轮询过 done，软件影子是"武装中"，而硬件其实已经冻结 ——
+         *   拿影子判就会把一份**录好的**记录 abort 掉（记录页按 STOP 丢数据）。
+         * ★ 已 done 的记录**保留**：它是完成的数据，STOP 只是停连续出帧。 */
+        rec_poll_done();
+        if ((g_rec_armed != 0U) && (g_rec_done == 0U)) {
+            mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+            if (g_rec_mode != 0U) {
+                mmio_wr(IDX_TRIG_CTL, g_rec_trig_ctl);
+            }
+            g_rec_armed = 0U;
+            g_rec_done  = 0U;
+            g_rec_warm  = 0U;
+            g_rec_early = 0U;
+        }
         /* ★ A7③（v1.0.0）：PROD 的**终止**作废一次测量窗口 —— 出帧期间窗口
          * 本来会被 fs_meas_poll 的 ⑤ 分支丢掉，这里把"窗口 + 连续性"一起立即清掉，
          * 下一次测量是全新的一对窗口（不会拿 PROD 之前的旧值当连续基准）。 */
@@ -10635,7 +11211,7 @@ int main(void)
 
     hsend("HELP");
     bad += hcheck("HELP lists table", strstr(g_out, "HELP") && strstr(g_out, "AWG")
-                                   && (ARRAY_LEN(CMDS) == 21U));
+                                   && (ARRAY_LEN(CMDS) == 23U));
     bad += hcheck("HELP lists PLCHK", strstr(g_out, "# HELP PLCHK ") != NULL);
     bad += hcheck("HELP lists PLCLK", strstr(g_out, "# HELP PLCLK ") != NULL);
     bad += hcheck("HELP lists MEAS", strstr(g_out, "# HELP MEAS ") != NULL);
@@ -10643,6 +11219,9 @@ int main(void)
     bad += hcheck("HELP lists BODE", strstr(g_out, "# HELP BODE ") != NULL);
     bad += hcheck("HELP lists RVLOAD", strstr(g_out, "# HELP RVLOAD ") != NULL);
     bad += hcheck("HELP lists FEATX", strstr(g_out, "# HELP FEATX ") != NULL);
+    /* ★ v1.15.0：两条新命令必须自动出现在 HELP 里（表驱动 ⇒ 只要在 CMDS[] 里）。 */
+    bad += hcheck("HELP lists REC", strstr(g_out, "# HELP REC ") != NULL);
+    bad += hcheck("HELP lists DEEPWIN", strstr(g_out, "# HELP DEEPWIN ") != NULL);
     bad += hcheck("HELP aliases", strstr(g_out, "alias of PROD") != NULL);
 
     hsend("RATE 2");
@@ -11372,7 +11951,7 @@ int main(void)
                   " lvl=0x00000000 rst=0x00000000 arm=0x00000000") != NULL);
     bad += hcheck("PLCLK clkoff warn", strstr(g_out, " warn=clkoff") != NULL);
     /* ★ v1.13.0（M.7）：`PLCLK RT` 子命令的确定性回包也钉在这一条里
-     *   （**不新增判据条数** ⇒ host 总数仍 485）。host 没有时基：src=none、
+     *   （**不新增判据条数**；v1.15.0 之前 host 总数是 485，现在是 536。）host 没有时基：src=none、
      *   min/avg/max 全 0 —— 格式/字段名/顺序必须稳定，板上同一行换成真实 ns。
      *   先切到 dispatch 镜像 + 假位流"邮箱软核可达"，RT 才有任务可投。 */
     g_host_rtl_caps = (19U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
@@ -14358,6 +14937,324 @@ int main(void)
                       && (hout_has("ETS_PHASE") != 0));
         g_host_ets_present = 1U;
         hsend("FMT 1");                  /* 还原，后面的 housekeeping 用 */
+    }
+
+    /* =========================================================================
+     * ★ v1.15.0：`REC` / `DEEPWIN` —— 深存储拆成"武装/冻结"与"按窗回读"
+     * 假硬件见 §3a：DEEP_FEED 由 `g_host_rtl_caps` 的 bit2 **现算**（不是单独开关）；
+     * feed 路径的 done 由"arm 之后又转了多少次转换（idx40 差分）"决定，所以判据用
+     * host_fifo_fill() 推进 idx40。锁六件事：
+     *   ① 参数面：n 域 / t|w 标志 / 参数个数（REC 与 DEEPWIN 各一组）；
+     *   ② core_v20（无 DEEP_FEED）：非阻塞 501；带 w 退回"边排空边等"，
+     *      且**真的排空**（g_host_pops 涨）、不发帧；
+     *   ③ 非阻塞 feed 路径：armed=1 立刻返回、**一个样本都不排空、不发帧**；
+     *   ④ STAT 的 rec= 五元组：armed → warm → done 的转变，early=0/1 两条路；
+     *   ⑤ 窗口读：逐点 == 假记录区图案 ((k*7)&0xFFF)、ns=min(1024,剩余)、
+     *      seq 连续、trailer 五个字段；
+     *   ⑥ 边界：len 16 下界 / 8192 上界 / start+len>n / 未冻结 500 / 无译码 501 /
+     *      满环 depth=0 ⇒ n=131072；STOP 对"武装未 done"中止、对"已 done"保留。
+     * 反面对照：老路径必须排空（pops > 0），feed 路径必须一次都不排空（pops == 0）。
+     * ====================================================================== */
+    {
+        u32 fr0, pops0, f, j, k, okpay, w, sq0;
+        const u32 fsz = SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U);   /* 2061 */
+        char tw[224];
+
+        /* 收掉任何残留的冻结记录；回到 FMT 1 / TRG 0；先把位流钉成 core_v20 */
+        g_host_rtl_caps           = 0U;
+        g_host_deep_present       = 1U;
+        g_host_deep_done_after_ms = 0U;
+        g_host_deep_feed_trig_fix = 0xFFFFFFFFU;
+        g_host_deep_trig          = 0U;
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        hsend("FMT 1");
+        hsend("TRG 0");
+
+        /* ---- ① 参数面 ---- */
+        hsend("REC");
+        bad += hcheck("REC without n -> 405 bad_arity", g_last_rc == (u32)ERR_ARITY);
+        hsend("REC 128");
+        bad += hcheck("REC 128 -> 400 (n domain is 0..127)",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        hsend("REC 2 x");
+        bad += hcheck("REC 2 x -> 400 (only t|w flags exist)",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        hsend("REC 2 t w extra");
+        bad += hcheck("REC with a 4th argument -> 405 bad_arity",
+                      g_last_rc == (u32)ERR_ARITY);
+        hsend("DEEPWIN");
+        bad += hcheck("DEEPWIN without args -> 405 bad_arity",
+                      g_last_rc == (u32)ERR_ARITY);
+        hsend("DEEPWIN 0");
+        bad += hcheck("DEEPWIN with one arg -> 405 bad_arity",
+                      g_last_rc == (u32)ERR_ARITY);
+        hsend("DEEPWIN 0 15");
+        bad += hcheck("DEEPWIN len 15 -> 400 (len domain is 16..8192)",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        hsend("DEEPWIN 0 8193");
+        bad += hcheck("DEEPWIN len 8193 -> 400 (upper bound)",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        hsend("DEEPWIN x 16");
+        bad += hcheck("DEEPWIN non-numeric start -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+
+        /* ---- ② core_v20：没有 DEEP_FEED ---- */
+        hsend("STAT");
+        bad += hcheck("STAT rec=0/0/0/0/0 before any REC (frozen record aborted)",
+                      strstr(g_out, " rec=0/0/0/0/0") != NULL);
+        fr0   = g_frames;
+        pops0 = g_host_pops;
+        hsend("REC 2");
+        bad += hcheck("REC (nonblocking) without DEEP_FEED -> 501 not_impl",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("nonblocking arm needs core_v21") != 0));
+        bad += hcheck("REC 501 sends no frame and drains nothing",
+                      (g_frames == fr0) && (g_host_pops == pops0));
+
+        /* ---- ③ core_v20 + w：退回"边排空边等"（不发帧，但**真的排空**）---- */
+        host_fifo_fill(2048U);
+        g_host_deep_force_writes = 0U;
+        pops0 = g_host_pops;
+        fr0   = g_frames;
+        hsend("REC 2 w");
+        bad += hcheck("REC 2 w on core_v20 falls back to drain-while-waiting (rc 0)",
+                      g_last_rc == 0U);
+        bad += hcheck("REC blocking trailer: armed=0 pre=2048 post=1024 mode=f "
+                      "done=1 n=3072 frames=3",
+                      (hout_has("# REC armed=0 pre=2048 post=1024 mode=f done=1 "
+                                "n=3072 frames=3 trig=") != 0)
+                      && (hout_has(" early=0") != 0)
+                      && (hout_has(" ms=") != 0));
+        bad += hcheck("REC blocking never sends a sample frame (reply is one text line)",
+                      g_frames == fr0);
+        bad += hcheck("REC blocking force mode wrote DEEP_CTL.FORCE exactly once",
+                      g_host_deep_force_writes == 1U);
+        bad += hcheck("REC on core_v20 really drained the FIFO (fallback path)",
+                      (g_host_pops - pops0) >= 1024U);
+        hsend("STAT");
+        bad += hcheck("STAT rec=0/1/1/0/<trig> after a fallback REC (warm from drain)",
+                      strstr(g_out, " rec=0/1/1/0/") != NULL);
+
+        /* ---- ④ DEEPWIN 边界与前置（先于窗口读）---- */
+        hsend("DEEPWIN 3000 73");       /* n=3072 ⇒ start+len=3073 > n */
+        bad += hcheck("DEEPWIN start+len > n -> 400 bad_arg",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        hsend("DEEPWIN 3072 16");       /* start >= n */
+        bad += hcheck("DEEPWIN start >= n -> 400 bad_arg",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        g_host_deep_present = 0U;       /* 老位流：idx68 未译码 */
+        hsend("DEEPWIN 0 16");
+        bad += hcheck("DEEPWIN without idx68 (old bitstream) -> 501 not_impl",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("DEEP_ADDR") != 0));
+        g_host_deep_present = 1U;
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        hsend("DEEPWIN 0 16");
+        bad += hcheck("DEEPWIN without a frozen record -> 500 hw_fail (not 503)",
+                      (g_last_rc == (u32)ERR_HW)
+                      && (hout_has("no frozen record") != 0));
+
+        /* 重新录一份（④把 ③ 的记录 abort 掉了）：同一份 fallback 记录供窗口读用。 */
+        host_fifo_fill(2048U);
+        hsend("REC 2 w");
+        bad += hcheck("fallback record re-armed for the window reads (n=3072)",
+                      (g_last_rc == 0U)
+                      && (hout_has("# REC armed=0 pre=2048 post=1024 mode=f done=1 "
+                                   "n=3072 frames=3 trig=") != 0));
+
+        /* ---- ⑤ 窗口读：逐点图案 / ns=min(1024,剩余) / seq / trailer ----
+         * 记录来自 ③：n=3072（PRE 2 + post 1024），假记录区图案 ((k*7)&0xFFF)。 */
+        sq0 = g_seq;
+        hsend("DEEPWIN 100 2048");      /* 2 帧：1024 + 1024，正好覆盖 100..2147 */
+        tw[0] = '\0';
+        okpay = 1U;
+        for (f = 0U; (f < 2U) && (okpay != 0U); f++) {
+            for (j = 0U; j < SCOPE_NS_MAX; j++) {
+                u32 off = (f * fsz) + 11U + (2U * j);
+                u32 code = (u32)(u8)g_out[off] | ((u32)(u8)g_out[off + 1U] << 8);
+
+                k = 100U + (f * SCOPE_NS_MAX) + j;
+                if (code != ((k * 7U) & 0xFFFU)) { okpay = 0U; break; }
+            }
+        }
+        bad += hcheck("DEEPWIN 2 frames carry mem[addr] verbatim (window 100..2147)",
+                      (okpay != 0U)
+                      && (g_tx_bytes >= (2U * fsz))
+                      && (g_tx_bytes <= ((2U * fsz) + 96U)));
+        bad += hcheck("DEEPWIN trailer: start/len/n/frames/first_seq",
+                      (hline_after("# DEEPWIN ", tw, (u32)sizeof tw) != 0)
+                      && (hfield_in(tw, " start=", &w) == 0) && (w == 100U)
+                      && (hfield_in(tw, " len=", &w) == 0) && (w == 2048U)
+                      && (hfield_in(tw, " n=", &w) == 0) && (w == 3072U)
+                      && (hfield_in(tw, " frames=", &w) == 0) && (w == 2U)
+                      && (hfield_in(tw, " first_seq=", &w) == 0) && (w == sq0));
+        {
+            u32 s0 = (u32)(u8)g_out[3] | ((u32)(u8)g_out[4] << 8)
+                   | ((u32)(u8)g_out[5] << 16) | ((u32)(u8)g_out[6] << 24);
+            u32 s1 = (u32)(u8)g_out[fsz + 3U] | ((u32)(u8)g_out[fsz + 4U] << 8)
+                   | ((u32)(u8)g_out[fsz + 5U] << 16) | ((u32)(u8)g_out[fsz + 6U] << 24);
+
+            bad += hcheck("DEEPWIN frames increment seq (first_seq, +1, ...)",
+                          (s0 == sq0) && (s1 == (sq0 + 1U)));
+        }
+        /* 尾部窗口：start=3000 len=72 ⇒ 1 帧 ns=72（**部分帧**，不是 1024） */
+        hsend("DEEPWIN 3000 72");
+        okpay = 1U;
+        for (j = 0U; j < 72U; j++) {
+            u32 off = 11U + (2U * j);
+            u32 code = (u32)(u8)g_out[off] | ((u32)(u8)g_out[off + 1U] << 8);
+
+            if (code != (((3000U + j) * 7U) & 0xFFFU)) { okpay = 0U; break; }
+        }
+        bad += hcheck("DEEPWIN partial frame: ns=72 (13+2*72 bytes) + trailer, ends at n",
+                      (okpay != 0U)
+                      && (g_tx_bytes >= (13U + (2U * 72U)))
+                      && (g_tx_bytes <= ((13U + (2U * 72U)) + 80U)));
+        /* 最小窗口 len=16 */
+        hsend("DEEPWIN 16 16");
+        bad += hcheck("DEEPWIN len=16 (lower bound) -> one ns=16 frame",
+                      (g_tx_bytes >= (13U + 32U))
+                      && (g_tx_bytes <= ((13U + 32U) + 80U))
+                      && (hout_has("# DEEPWIN start=16 len=16 n=3072 frames=1") != 0));
+
+        /* ---- ⑥ core_v21 / DEEP_FEED：非阻塞武装 + STAT 五元组 ---- */
+        g_host_rtl_caps = (21U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                        | RTL_CAP_DEEP_FEED;
+        hsend("TRG 0");
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        host_fifo_fill(1024U);
+        pops0 = g_host_pops;
+        fr0   = g_frames;
+        hsend("REC 2");
+        bad += hcheck("REC 2 on core_v21 arms nonblocking: armed=1 pre=2048 mode=f done=0 trig=0",
+                      (g_last_rc == 0U)
+                      && (hout_has("# REC armed=1 pre=2048 post=1024 mode=f done=0 trig=0") != 0));
+        bad += hcheck("REC nonblocking sends no frame and drains no FIFO sample",
+                      (g_frames == fr0) && (g_host_pops == pops0));
+        hsend("STAT");
+        bad += hcheck("STAT rec=1/0/0/0/<trig> right after a nonblocking arm",
+                      strstr(g_out, " rec=1/0/0/0/") != NULL);
+        /* force 模式 done 在"触发后 post 个样本" ⇒ 推 1024 个转换就冻结 */
+        host_fifo_fill(1024U);
+        hsend("STAT");
+        bad += hcheck("STAT rec=0/1/1/0/ once force+post samples streamed in",
+                      strstr(g_out, " rec=0/1/1/0/") != NULL);
+        /* 这条记录 n=3072 ⇒ DEEPWIN 在 feed 路径上同样可读 */
+        hsend("DEEPWIN 1024 1024");
+        okpay = 1U;
+        for (j = 0U; j < SCOPE_NS_MAX; j++) {
+            u32 off = 11U + (2U * j);
+            u32 code = (u32)(u8)g_out[off] | ((u32)(u8)g_out[off + 1U] << 8);
+
+            if (code != (((1024U + j) * 7U) & 0xFFFU)) { okpay = 0U; break; }
+        }
+        bad += hcheck("DEEPWIN reads the feed-path record too (pattern exact, n=3072)",
+                      (okpay != 0U)
+                      && (hout_has("# DEEPWIN start=1024 len=1024 n=3072 frames=1") != 0));
+
+        /* ---- ⑦ t 模式：预热 warm 的实时转变 + done 后收闸门 ---- */
+        hsend("TRG 1 R");
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        host_fifo_fill(1024U);
+        hsend("REC 2 t");
+        bad += hcheck("REC 2 t nonblocking arms and reports mode=t",
+                      (g_last_rc == 0U)
+                      && (hout_has("# REC armed=1 pre=2048 post=1024 mode=t done=0 trig=0") != 0));
+        host_fifo_fill(1024U);          /* delta = 1024 < pre */
+        hsend("STAT");
+        bad += hcheck("STAT rec= armed but warm=0 before pre samples streamed in",
+                      strstr(g_out, " rec=1/0/0/0/") != NULL);
+        host_fifo_fill(1024U);          /* delta = 2048 == pre */
+        hsend("STAT");
+        bad += hcheck("STAT rec= warm=1 once pre samples streamed in (not done yet)",
+                      strstr(g_out, " rec=1/1/0/0/") != NULL);
+        host_fifo_fill(1024U);          /* delta = 3072 == n ⇒ done */
+        hsend("STAT");
+        bad += hcheck("STAT rec=0/1/1/0/ after trigger+post (early=0 on a warm record)",
+                      strstr(g_out, " rec=0/1/1/0/") != NULL);
+        bad += hcheck("t-mode record closes the trigger gate and clears sticky fired",
+                      (g_host_deep_trigopen == 0U)
+                      && ((g_mm[IDX_TRIG_ST] & TRIG_ST_FIRED) == 0U));
+
+        /* ---- ⑧ early=1：触发早于预热完成 ---- */
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        host_fifo_fill(1024U);
+        g_host_deep_feed_trig_fix = 512U;      /* 沿在预热完成前就来了 */
+        hsend("REC 2 t");
+        host_fifo_fill(2048U);                 /* delta 2048 >= 512+1024 ⇒ done */
+        hsend("STAT");
+        bad += hcheck("STAT rec=0/0/1/1/ when the edge came before warm (early=1)",
+                      strstr(g_out, " rec=0/0/1/1/") != NULL);
+        g_host_deep_feed_trig_fix = 0xFFFFFFFFU;
+
+        /* ---- ⑨ feed 路径的阻塞版：不发帧、不排空、trailer 字段齐全 ---- */
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        host_fifo_fill(1024U);
+        g_host_deep_done_after_ms = 1U;        /* 时间夹具：1 ms 后 done（无转换）*/
+        pops0 = g_host_pops;
+        fr0   = g_frames;
+        hsend("REC 1 w");
+        bad += hcheck("REC 1 w on core_v21: blocking trailer armed=0 pre=1024 n=2048 "
+                      "mode=f done=1 early=0",
+                      (g_last_rc == 0U)
+                      && (hout_has("# REC armed=0 pre=1024 post=1024 mode=f done=1 "
+                                   "n=2048 frames=2 trig=") != 0)
+                      && (hout_has(" early=0") != 0));
+        bad += hcheck("feed-path blocking REC drains zero FIFO samples (decoupled take)",
+                      (g_host_pops == pops0) && (g_frames == fr0));
+        /* t 模式 + 时间夹具：从 arm 起 0 个转换就 done ⇒ 预热没完成 ⇒ early=1 */
+        host_fifo_fill(1024U);
+        hsend("REC 2 t w");
+        bad += hcheck("blocking t-mode with the edge before warm reports early=1",
+                      (g_last_rc == 0U) && (hout_has(" early=1") != 0));
+        g_host_deep_done_after_ms = 0U;
+
+        /* ---- ⑩ 满环：depth=0 ⇒ n=131072（17 位字段回绕）---- */
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        g_host_deep_depth = 0U;                /* 满环 */
+        g_host_deep_done  = 1U;
+        g_host_deep_trig  = 0x1234U;
+        hsend("DEEPWIN 131056 16");
+        bad += hcheck("DEEPWIN on a full ring (depth=0) -> n=131072, last 16 points",
+                      (g_last_rc == 0U)
+                      && (hout_has("# DEEPWIN start=131056 len=16 n=131072 frames=1") != 0));
+        hsend("DEEPWIN 131057 16");            /* start+len = 131073 > 131072 */
+        bad += hcheck("DEEPWIN full-ring boundary start+len > 131072 -> 400",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+
+        /* ---- ⑪ STOP 语义：武装未 done ⇒ 中止；已 done ⇒ 保留 ---- */
+        host_fifo_fill(1024U);
+        hsend("REC 2 t");                      /* 武装、不推进 ⇒ 未 done */
+        bad += hcheck("REC arms again after a finished record (armed, not done)",
+                      (g_last_rc == 0U) && (hout_has(" done=0 trig=0") != 0));
+        hsend("STOP");
+        hsend("STAT");
+        bad += hcheck("STOP aborts an armed-not-done record (rec=0/0/0/0/...)",
+                      strstr(g_out, " rec=0/0/0/0/") != NULL);
+        hsend("DEEPWIN 0 16");
+        bad += hcheck("after STOP-abort there is no frozen record -> 500",
+                      (g_last_rc == (u32)ERR_HW)
+                      && (hout_has("no frozen record") != 0));
+        /* 已 done 的记录：STOP 只是停连续出帧，记录必须留着 */
+        host_fifo_fill(1024U);
+        hsend("REC 1");
+        host_fifo_fill(1024U);                 /* force+post ⇒ done */
+        hsend("STOP");
+        hsend("STAT");
+        bad += hcheck("STOP keeps a finished record (rec done stays 1)",
+                      (g_last_rc == 0U)
+                      && (strstr(g_out, " rec=0/1/1/0/") != NULL));
+        hsend("DEEPWIN 0 16");
+        bad += hcheck("the preserved record is still readable after STOP",
+                      (g_last_rc == 0U)
+                      && (hout_has("# DEEPWIN start=0 len=16 n=2048 frames=1") != 0));
+
+        /* 还原：位流夹具回到 core_v20、无冻结记录、TRG 0 / FMT 1 给 housekeeping */
+        g_host_rtl_caps = 0U;
+        g_host_deep_trig = 0U;
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        hsend("TRG 0");
+        hsend("FMT 1");
     }
 
     housekeeping();

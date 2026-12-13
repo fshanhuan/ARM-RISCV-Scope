@@ -97,6 +97,11 @@ CMD_TABLE = {
     "EDGE": ("edge", 0, 1, 0),
     "ENV":  ("flag", 0, 1, 1),
     "PROD": ("flag", 0, 2, 1),
+    # v1.15.0 触发前后回看（只登记，不参与老面板的参数行构建；老 GUI/CLI
+    # 仍可用自由输入框下发，未知命令不会崩）。REC 的 t/w 是可选的，DEEPWIN
+    # 需要两个参数，这里登记的是各自的主要数值范围。
+    "REC":  ("int", 0, 127, 1),
+    "DEEPWIN": ("int", 16, 8192, 16),
 }
 
 PANEL_SETTINGS = {
@@ -895,8 +900,9 @@ def make_transport(args, source):
 STAT_V1_FIELDS = ("fclk", "fshw", "fs", "rate", "ns", "ch", "trg", "lvl", "cnt",
                   "ovf", "run", "env", "fmt", "dbg")
 # v0.2.0 在行尾追加的字段（只追加、老字段顺序不变）。
+# v1.15.0 再追加 rec=<armed>/<warm>/<done>/<early>/<trig>（触发记录状态）。
 STAT_V2_FIELDS = ("duty", "gap", "alm", "almn", "pst", "cnt64h", "cnt64l",
-                  "blk", "rv", "plseq", "featver")
+                  "blk", "rv", "plseq", "featver", "rec")
 STAT_ALL_FIELDS = STAT_V1_FIELDS + STAT_V2_FIELDS
 STAT_ALL_SET = frozenset(STAT_ALL_FIELDS)
 
@@ -1000,6 +1006,9 @@ def stat_v2_line(stat, plseq_delta=None):
         "plseq=%s" % plseq,
         "featver=%s" % fmt_stat_hex(stat, "featver"),
     ]
+    if stat.get("rec") is not None:
+        # v1.15.0：触发记录状态 armed/warm/done/early/trig，按原文显示（复合值不是数）。
+        parts.append("rec=%s" % stat["rec"])
     for name in sorted(stat.get("unknown") or {}):
         parts.append("+%s=%s" % (name, stat["unknown"][name]))
     line = " ".join(parts)

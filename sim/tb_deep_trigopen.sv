@@ -13,9 +13,10 @@
  *        │ fired
  *        ├──> rec_mmio（idx45/46 读真实状态）
  *        └──> deep_mem.trig（与 idx65.bit1 的 force 相或）
- *     xadc_sampler（TRIG_GATE=1, TRIG_OPEN_EN=1）：
- *        trig_ok = !trig_en || trig_fired || trig_open    ← 本项新增的那一位
- *        fifo_wr / fifo_wdata ──> deep_mem.wr_en / wr_data
+ *     xadc_sampler（TRIG_GATE=1, TRIG_OPEN_EN=1, BLK_EN=1）：
+ *        trig_ok = !trig_en || trig_fired || trig_open    ← A1 新增的那一位
+ *        fifo_wr / fifo_wdata ──> （历史回接，core_v21 起仅作对照观测）
+ *        deep_wr / deep_wdata ──> deep_mem.wr_en / wr_data   ← ★ core_v21 的专用通路
  *
  * 为什么用"脚本化 DRP 从机"而不是真 XADC：本台要的是**确定的样本序列**
  * （1000 → 2500 台阶），真 XADC 的片内温度通道给不出这种台阶；行为级从机完全
@@ -37,8 +38,18 @@
  *      ② 有跨阈时虽然会冻，但 trig_ptr 紧贴 arm（trig_off ≤ 2，force 同形）⇒
  *      证明这一位是承重的，不是装饰；
  *   T6 ABORT 清位：写 idx65 = ABORT（只带 bit2）⇒ deep_trigopen 回 0、done 清 0；
- *   T7 idx81 RTL_CAPS 的 bit0 = 1、core 号 = 20（core_v20 整字 = 0x0000_141B；位定义见 rec_mmio 的
- *      localparam），且**写 idx81 不改变它**（只读）。
+ *   T7 idx81 RTL_CAPS 的 bit0 = 1、bit2 = 1（DEEP_FEED）、core 号 = 21
+ *      （core_v21 整字 = 0x0000_151F；位定义见 rec_mmio 的 localparam），
+ *      且**写 idx81 不改变它**（只读）。
+ *   T8 ★ core_v21：**FIFO 满且无人弹**时深存储照写 —— 不排空 FIFO 把 level 顶到
+ *      1024，再喂 32 个转换：FIFO 写入数 0、level 不动、无 `deep_wr` 停顿
+ *      （32 个转换 = 32 个深写）；core_v20 及以前这里会因为 `!full` 一起停；
+ *   T9 ★ core_v21：**块门控（PROD 2）期间**深存储照写 —— frame_ns=16、RATE_DIV=2、
+ *      写 idx38 bit3 进块模式：FIFO 正好收 16 个就停（blk_stop），之后 16 个转换
+ *      里 FIFO 再写 0 个、深写照旧 8 个（RATE_DIV=2 的抽取相位**没被块门控冻结**，
+ *      这是"独立 deep_ph"承重的证据）；
+ *   T10 ★ core_v21：trig_en=1 / trig_open=0 ⇒ 触发前**零深写**，fired=1 之后恢复写
+ *      （说明解耦没有把触发闸门一起放开）。
  *
  * 跑法（工程根目录，.vvp 一定编到 %TEMP%，不要留在仓库里）：
  *   iverilog -g2012 -o %TEMP%\tb_deep_trigopen.vvp sim\tb_deep_trigopen.sv ^
@@ -86,6 +97,7 @@ module tb_deep_trigopen;
     logic        adc_frame_stb;
     logic [15:0] adc_frame_cnt;
     logic [10:0] adc_frame_pos;
+    logic        adc_blk;              // ★ T9：idx38.bit3 块门控（rec_mmio → 采样器）
 
     /* ------------------------- 触发三根线（板级同名） ------------------------ */
     logic [15:0] trig_th;
@@ -97,6 +109,11 @@ module tb_deep_trigopen;
     /* ---------------------------- 深存储边带（板级同名） ---------------------------- */
     logic        adc_fifo_wr;
     logic [15:0] adc_fifo_wdata;
+    /* ★ core_v21：深存储**专用**写使能/数据（DEEP_FEED）—— 与 FIFO 那一路解耦。
+     *   TB 照 board_top_ps_rec 的接法：deep_mem.wr_en/wr_data 接这两根，
+     *   fifo_wr/fifo_wdata 只留作对照观测（证明 FIFO 那一路没被改动）。 */
+    logic        adc_deep_wr;
+    logic [15:0] adc_deep_wdata;
     logic        deep_arm, deep_force, deep_abort, deep_trigopen;
     logic [16:0] deep_pre, deep_post, deep_rd_addr;
     logic        deep_rd_en;
@@ -140,6 +157,7 @@ module tb_deep_trigopen;
         .adc_rd_data (adc_rd_data), .adc_last (adc_last),
         .adc_level (adc_level), .adc_full (adc_full), .adc_ovf (adc_ovf),
         .adc_cnt (adc_cnt),
+        .adc_blk (adc_blk),                 // ★ T9：idx38.bit3 块门控
 
         .adc_run (adc_run), .adc_rate_div (adc_rate_div),
         .adc_frame_ns (adc_frame_ns), .adc_acq_reset (adc_acq_reset),
@@ -176,8 +194,8 @@ module tb_deep_trigopen;
         .FIFO_AW      (10),
         .ACQ_EN       (1'b1),       // 板级也是这么传的
         .TRIG_GATE    (1'b1),       // 触发闸门：wr_en = run && (!trig_en || fired || open)
-        .TRIG_OPEN_EN (1'b1),       // ★ 本项新增：放行 trig_open
-        .BLK_EN       (1'b0),       // 块门控与本项无关，关掉
+        .TRIG_OPEN_EN (1'b1),       // ★ A1 新增：放行 trig_open
+        .BLK_EN       (1'b1),       // ★ T9 起打开块门控（blk 默认 0 ⇒ 其它用例逐拍不变）
         .CFG_EN       (1'b0)        // DRP 写通道与本项无关，关掉
     ) u_adc (
         .clk (clk), .rst (rst),
@@ -189,7 +207,10 @@ module tb_deep_trigopen;
         .rd_data (adc_rd_data), .level (adc_level),
         .full (adc_full), .overflow (adc_ovf), .sample_cnt (adc_cnt),
         .last_data (adc_last), .sample_stb (adc_sample_stb),
+        /* ★ core_v21：FIFO 抽头只留作对照（板级深存储已不接它） */
         .fifo_wr (adc_fifo_wr), .fifo_wdata (adc_fifo_wdata),
+        /* ★ core_v21：深存储专用写使能/数据 → deep_mem（逐根照抄板级 §3d） */
+        .deep_wr (adc_deep_wr), .deep_wdata (adc_deep_wdata),
 
         .run       (adc_run),
         .rate_div  (adc_rate_div),
@@ -198,7 +219,7 @@ module tb_deep_trigopen;
         .trig_en    (trig_en),
         .trig_fired (trig_fired),
         .trig_open  (deep_trigopen),      // ★ 与板级逐根一致（rec_mmio 的 bit3）
-        .blk        (1'b0),
+        .blk        (adc_blk),            // ★ T9：块门控（默认 0 ⇒ 其它用例不变）
         .frame_stb (adc_frame_stb),
         .frame_cnt (adc_frame_cnt),
         .frame_pos (adc_frame_pos),
@@ -239,12 +260,14 @@ module tb_deep_trigopen;
         .above        (trig_above)
     );
 
-    /* ============================ 被测：deep_mem ============================ */
+    /* ============================ 被测：deep_mem ============================
+     * ★ core_v21：wr_en 接**深存储专用** `deep_wr`（不含 FIFO full / 块门控），
+     *   与板级 board_top_ps_rec §3d 逐根一致。数据仍是同一拍 `rx`。 */
     deep_mem #(.AW (17)) u_deep (
         .clk      (clk),
         .rst      (rst),
-        .wr_en    (adc_fifo_wr),
-        .wr_data  (adc_fifo_wdata),
+        .wr_en    (adc_deep_wr),
+        .wr_data  (adc_deep_wdata),
         .arm      (deep_arm),
         .abort    (deep_abort),
         .trig     (deep_trig),
@@ -294,16 +317,22 @@ module tb_deep_trigopen;
 
     /* ------------------------- 观测：转换次数 / 深存储写入次数 -------------------------
      * ★ wp_shadow 必须与 deep_mem 的 `wr_ok = wr_en && !done` **逐拍同义**：
-     *   done=1 之后采样器照常 fifo_wr，但 deep_mem 的写指针停住。若这里只数
-     *   adc_fifo_wr，冻结之后 shadow 会越跑越远，`base` 就不等于 deep_mem 的 base
-     *   （本台第一次跑就是这么错的：trig_off 算成 -6）。 */
+     *   done=1 之后采样器照常 deep_wr，但 deep_mem 的写指针停住。若这里只数
+     *   adc_deep_wr，冻结之后 shadow 会越跑越远，`base` 就不等于 deep_mem 的 base
+     *   （本台第一次跑就是这么错的：trig_off 算成 -6）。
+     * ★ fw_cnt / dw_cnt 是**原始**使能计数（不带 done 门控），T8/T9/T10 用它们
+     *   分别证明"FIFO 不再写"与"深存储照写"这两件事同时成立。 */
     int cap_cnt    = 0;
     int wr_cnt     = 0;         // 采样器到深存储的写入尝试（含冻结后的）
     int wp_shadow  = 0;         // = deep_mem.wptr（冻结后不再 +1）
+    int fw_cnt     = 0;         // FIFO 使能脉冲数（= do_wr，含 full 前）
+    int dw_cnt     = 0;         // 深存储使能脉冲数（= deep_wr，不含 full/blk 门控）
     always @(posedge clk) begin
         if (adc_sample_stb) cap_cnt <= cap_cnt + 1;
-        if (adc_fifo_wr)    wr_cnt  <= wr_cnt  + 1;
-        if (adc_fifo_wr && !deep_done) wp_shadow <= wp_shadow + 1;
+        if (adc_deep_wr)    wr_cnt  <= wr_cnt  + 1;
+        if (adc_deep_wr && !deep_done) wp_shadow <= wp_shadow + 1;
+        if (adc_fifo_wr)    fw_cnt  <= fw_cnt  + 1;
+        if (adc_deep_wr)    dw_cnt  <= dw_cnt  + 1;
     end
 
     /* trig_ptr 是 17 位（idx70 只给低 16 位）；本台总点数 < 65536 ⇒ 直接当整数用。
@@ -426,6 +455,10 @@ module tb_deep_trigopen;
         mmio_wr(7'd43, TH[15:0]);       // 阈值
         mmio_wr(7'd66, PRE[16:0]);      // 预触发点数
         mmio_wr(7'd67, POST[16:0]);     // 触发后点数
+        /* ★ T9 起打开 BLK_EN。块门控那个用例自己负责把 blk 拉高/拉回 0；
+         *   这里**不能**顺手清 idx38 —— 写 0 会同时把 ADC en 关掉（H3），
+         *   而 T5a 等用例并不重写 idx38=1。 */
+        mmio_wr(7'd44, 32'h0);          // TRIG_CTL: en=0（需要触发的用例再显式开）
     endtask
 
     /* =========================================================================
@@ -628,20 +661,23 @@ module tb_deep_trigopen;
     endtask
 
     /* =========================================================================
-     * T7：idx81 RTL_CAPS —— T1 提交时 = 0x0000_0D01，且只读
+     * T7：idx81 RTL_CAPS —— core_v21 起原型 = 0x0000_151F（核心号 21 + bit2 DEEP_FEED）
      * ====================================================================== */
     task automatic t7_rtl_caps;
         int v, v2;
         case_err = 0;
-        $display("---- T7: idx81 RTL_CAPS (core_v20 = 0x0000_141B), write has no effect ----");
+        $display("---- T7: idx81 RTL_CAPS (core_v21 = 0x0000_151F), write has no effect ----");
 
         rd32(7'd81, v);
-        $display("       (idx81 read = 0x%08x; core_v20 整字 = 0x0000_141B)", v);
-        /* ★ 这里**故意不判整字相等**：T2/T3/T4 会分别把 bit1/bit2/bit3 置 1，
-         *   整字会变成 0x0D03/0x0D07/0x0D0F。能力字是"逐位叠加"的，本台钉的是
-         *   T1 位（bit0）+ core 序号 + 保留位，这样 T2..T4 提交后本台仍然绿。 */
+        $display("       (idx81 read = 0x%08x; core_v21 整字 = 0x0000_151F)", v);
+        /* ★ T7 是**唯一**判整字的地方：能力位现在齐了（bit0/1/2/3/4 全 1），
+         *   所以直接钉 0x0000_151F —— 核心号或任何能力位再动一位，这里立刻红。 */
+        chk("T7 RTL_CAPS whole word", v, 32'h0000_151F);
         chk("T7 bit0 = deep_trigopen supported", (v >> 0) & 1, 1);
-        chk("T7 core number [15:8] = 20",        (v >> 8) & 32'hFF, 20);
+        /* ★ core_v21：bit2 = DEEP_FEED（深存储写使能解耦）。
+         *   固件按 0x4 探这一位，位号是固件侧定死的 ⇒ 这里钉死 bit2。 */
+        chk("T7 bit2 = DEEP_FEED (deep write decoupled)", (v >> 2) & 1, 1);
+        chk("T7 core number [15:8] = 21",        (v >> 8) & 32'hFF, 21);
         chk("T7 [31:16] reserved = 0",           (v >> 16) & 32'hFFFF, 0);
         chk("T7 [7:5] reserved = 0",             (v >> 5) & 32'h7, 0);
         /* ★ core_v15：bit4 = 邮箱在 CPU 侧可达（不是"寄存器存在"，那是 bit1 的事）。
@@ -656,9 +692,133 @@ module tb_deep_trigopen;
         mmio_wr(7'd81, 32'hFFFF_FFFF);
         rd32(7'd81, v2);
         chk("T7 write idx81 (all ones) does not change it", v2, v);
-        chk("T7 bit0 still 1 after writes", (v2 >> 0) & 1, 1);
+        chk("T7 bit2 still 1 after writes", (v2 >> 2) & 1, 1);
 
         case_done("T7 RTL_CAPS readable, constant, write-ignored");
+    endtask
+
+    /* =========================================================================
+     * T8（core_v21）：FIFO 满且无人弹 ⇒ 深存储照写
+     *   core_v20 及以前 `deep_mem.wr_en` 接 `do_wr`（含 `!full`）⇒ FIFO 一满，
+     *   深存储跟着停在 1024 点，要录满 131072 点必须全程排空 FIFO。
+     *   本用例**故意不弹**：把 FIFO 顶满，再喂 32 个转换 ——
+     *   FIFO 那一路 0 写、level 不动；深存储那一路 32 写。两件事同时成立才算解耦。
+     * ====================================================================== */
+    task automatic t8_full_feed;
+        int l0, dw0, fw0, w0, c0, guard;
+        case_err = 0;
+        $display("---- T8: FIFO full + nobody pops -> deep writes continue ----");
+
+        acq_clean();
+        seq_run = 1'b0;                 // 样本值不重要（全 0 也不会触发）
+        mmio_wr(7'd65, 32'h8);          // trig_open=1（本用例不判触发，纯放行）
+        mmio_wr(7'd44, 32'h0);          // trig_en=0
+        mmio_wr(7'd38, 32'h1);          // ADC en=1，blk=0
+        mmio_wr(7'd50, 32'h1);          // RUN=1；PS 不写 idx38.bit2 ⇒ 没人弹 FIFO
+
+        /* 等 FIFO 填满：1024 个样本 × 16 拍/样本 ≈ 16k 拍。 */
+        guard = 0;
+        while (!adc_full && (guard < 200000)) begin
+            @(negedge clk);
+            guard++;
+        end
+        chk("T8 FIFO reached full (nobody pops)", adc_full, 1);
+        chk("T8 FIFO level == depth",             adc_level, 1024);
+
+        l0 = adc_level; dw0 = dw_cnt; fw0 = fw_cnt; w0 = wp_shadow; c0 = adc_cnt;
+        wait_caps(32);                  // 满着再喂 32 个转换
+        chk("T8 full: FIFO level unchanged",                  adc_level, l0);
+        chk("T8 full: FIFO writes during 32 conversions",     fw_cnt - fw0, 0);
+        chk("T8 full: deep writes during 32 conversions",     dw_cnt - dw0, 32);
+        chk("T8 full: deep_mem wptr advanced",                wp_shadow - w0, 32);
+        chk("T8 full: ADC_CNT still +32",                     adc_cnt - c0, 32);
+
+        case_done("T8 FIFO-full no longer stalls the deep store (DEEP_FEED)");
+    endtask
+
+    /* =========================================================================
+     * T10（core_v21）：解耦**没有**把触发闸门一起放开
+     *   trig_en=1 / trig_open=0：触发前零深写（与 T1 的 FIFO 语义一致），
+     *   跨阈后 fired=1 ⇒ 深写立刻恢复。这是"deep_wr 仍含触发闸门"的正面证据；
+     *   只测 T8/T9 会漏掉"顺手把 !trig_en 也删了"这个改错。
+     * ====================================================================== */
+    task automatic t10_trig_gate_kept;
+        int dw0, fw0, guard, st;
+        case_err = 0;
+        $display("---- T10: trig_en=1/trig_open=0 -> zero deep write before fired ----");
+
+        acq_clean();
+        seq_fill(0, PRE, 16'd1000);             // 前 PRE 个低于阈值
+        seq_fill(PRE, SEQN - PRE, 16'd2500);    // 之后全部跨阈
+        seq_start();
+        mmio_wr(7'd65, 32'h0);          // trig_open=0
+        mmio_wr(7'd44, 32'h1);          // TRIG en=1（判沿开着）
+        mmio_wr(7'd38, 32'h1);          // ADC en=1
+        mmio_wr(7'd50, 32'h1);          // RUN=1
+
+        wait_caps(4);                   // 触发前（前 8 个低电平）
+        dw0 = dw_cnt; fw0 = fw_cnt;
+        wait_caps(2);
+        chk("T10 before fired: deep writes", dw_cnt - dw0, 0);
+        chk("T10 before fired: FIFO writes", fw_cnt - fw0, 0);
+
+        guard = 0;
+        while (!trig_fired && (guard < 4000)) begin
+            @(negedge clk);
+            guard++;
+        end
+        chk("T10 crossing produced fired", trig_fired, 1);
+
+        dw0 = dw_cnt; fw0 = fw_cnt;
+        wait_caps(8);
+        rd32(7'd45, st);
+        chk("T10 after fired: deep writes resume",   dw_cnt - dw0, 8);
+        chk("T10 after fired: FIFO writes resume",   fw_cnt - fw0, 8);
+        chk("T10 after fired: TRIG_ST.fired",        st & 1, 1);
+
+        case_done("T10 trigger gate still gates deep_wr (decoupling is not a bypass)");
+    endtask
+
+    /* =========================================================================
+     * T9（core_v21）：块门控（PROD 2）期间深存储照写
+     *   frame_ns=16、RATE_DIV=2、ADC_CTL=0x9（en=1 + blk=1）：
+     *   FIFO 正好收 16 个就 blk_stop；之后 16 个转换里 FIFO 再写 0 个，
+     *   深存储按 RATE_DIV=2 照写 8 个 —— 这说明深写用的是**独立的抽取相位**
+     *   `deep_ph`，没有跟着被块门控冻结的 `rate_ph` 一起停（那是本项最容易写错的点）。
+     * ====================================================================== */
+    task automatic t9_block_feed;
+        int l0, dw0, fw0, guard;
+        case_err = 0;
+        $display("---- T9: block gating (PROD 2) -> deep writes continue ----");
+
+        acq_clean();
+        mmio_wr(7'd48, 32'd2);          // RATE_DIV=2（顺带证明深写的抽取相位不被块停冻结）
+        mmio_wr(7'd49, 32'd16);         // FRAME_NS=16 ⇒ 一块 16 个样本
+        mmio_wr(7'd65, 32'h8);          // trig_open=1（与块门控是两件独立的事）
+        mmio_wr(7'd44, 32'h0);          // trig_en=0
+        seq_run = 1'b0;
+        mmio_wr(7'd38, 32'h9);          // ★ ADC_CTL: en=1 + blk=1（bit3，PROD 2 语义）
+        mmio_wr(7'd50, 32'h1);          // RUN=1
+
+        guard = 0;
+        while ((adc_level < 16) && (guard < 200000)) begin
+            @(negedge clk);
+            guard++;
+        end
+        @(negedge clk);                 // blk_stop 与最后一个样本同拍置起
+        chk("T9 block filled exactly frame_ns", adc_level, 16);
+        chk("T9 frame_stb pulses at block end (frame_cnt>0)", adc_frame_cnt, 1);
+
+        l0 = adc_level; dw0 = dw_cnt; fw0 = fw_cnt;
+        wait_caps(16);                  // 块停写后继续来 16 个转换
+        chk("T9 block-gated: FIFO level unchanged",                 adc_level, l0);
+        chk("T9 block-gated: FIFO writes during 16 conversions",    fw_cnt - fw0, 0);
+        chk("T9 block-gated: deep writes during 16 conversions (=16/2)", dw_cnt - dw0, 8);
+
+        mmio_wr(7'd50, 32'h2);          // STOP
+        mmio_wr(7'd38, 32'h1);          // 退出块模式（blk=0，en 保持）
+
+        case_done("T9 block gating no longer stalls the deep store (DEEP_FEED)");
     endtask
 
     /* ================================ 主流程 ================================ */
@@ -680,6 +840,9 @@ module tb_deep_trigopen;
         t5_ablate();
         t6_abort_clears();
         t7_rtl_caps();
+        t8_full_feed();
+        t10_trig_gate_kept();
+        t9_block_feed();
 
         $display("");
         $display("==================================================================");

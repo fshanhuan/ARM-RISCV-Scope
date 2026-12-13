@@ -21,6 +21,15 @@ RECORD_FRAME = 1024
 BUCKETS = 1024
 TIMEBASES = (5e-5, 1e-4, 2e-4, 5e-4, .001, .002, .005, .01, .02, .05, .1)
 
+# ★ 电压显示不是"做不到"，而是要分清"标称"和"实测校准":
+#   板级事实：XADC 辅助通道（AD11/AD6）量程 0–1 V，12 位码 0..4095
+#   （board/xadc_sampler.sv 与 board/meas_unit.sv 的换算；1 码 = 244.14 µV）。
+#   所以默认就按这个标称量程显示电压；用户在「电压校准…」里填实测增益/零点后
+#   才标"已校准"。原始码（LSB）一直可选，CSV 导出始终保留原始码。
+ADC_FULL_SCALE_V = 1.0
+ADC_CODES = 4096
+NOMINAL_V_PER_CODE = ADC_FULL_SCALE_V / ADC_CODES
+
 
 def time_label(seconds):
     return f"{seconds * 1e6:g} µs" if seconds < .001 else f"{seconds * 1e3:g} ms"
@@ -261,6 +270,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.boot_phase = ""
             self.banner_deadline = None
             self.build_ui()
+            self.calibrate_button.setText(self.calibrate_button_text(args.ch))
+            self.update_unit_note(args.ch)
             self.log.appendPlainText(source.describe() + "\n" + transport.describe())
             if isinstance(transport, scope.MailboxTransport) and not transport.ready:
                 self.notice.setText("等待板卡启动信息。也可在数据源中选择本次固件的启动抓包。")
@@ -483,7 +494,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             form = QtWidgets.QFormLayout()
             form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
             self.channel = self.combo([(f"CH {c}", c) for c in range(3)], args.ch)
-            self.channel.currentIndexChanged.connect(self.apply_channel)
+            # 连接放到最后：apply_channel() 会用到 unit/calibrate_button/unit_note，
+            # 而 combo() 建的时候就会发一次 currentIndexChanged。
             self.form_row(form, "输入通道", self.channel)
             choices = [(time_label(t) + "/格", t) for t in TIMEBASES]
             if replay or read_only:
@@ -507,9 +519,17 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.level.setKeyboardTracking(False)
             self.level.valueChanged.connect(self.apply_level)
             self.form_row(form, "触发电平", self.level)
+            self.unit = self.combo([("电压 V（标称 0–1 V）", "V"), ("原始码 LSB", "LSB")],
+                                   self.display_unit(args.ch))
+            self.unit.currentIndexChanged.connect(self.apply_display_unit)
+            self.form_row(form, "显示单位", self.unit)
             side.addLayout(form)
-            self.button("电压校准…", self.calibrate, side)
+            self.calibrate_button = self.button(self.calibrate_button_text(args.ch), self.calibrate, side)
+            self.unit_note = self.label("")
+            self.unit_note.setWordWrap(True)
+            side.addWidget(self.unit_note)
             side.addStretch()
+            self.channel.currentIndexChanged.connect(self.apply_channel)
             self.live_summary = self.label("等待波形")
             self.live_summary.setWordWrap(True)
             side.addWidget(self.live_summary)
@@ -858,10 +878,18 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             return Command(("TRG", self.trigger_mode.currentData(), self.edge.currentData()))
 
         def apply_channel(self, *_):
+            channel = self.channel.currentData()
+            self.set_choice(self.unit, self.display_unit(channel))
+            self.calibrate_button.setText(self.calibrate_button_text(channel))
+            self.update_unit_note(channel)
             if controllable and self.board_ready:
-                self.start(self.apply_steps([Command(("CH", self.channel.currentData()))], self.running),
+                self.start(self.apply_steps([Command(("CH", channel))], self.running),
                            "切换输入通道")
             self.update_trigger_line()
+
+        def apply_display_unit(self, *_):
+            channel = self.frame["ch"] if self.frame is not None else self.channel.currentData()
+            self.set_display_unit(channel, self.unit.currentData())
 
         def apply_timebase(self, *_):
             self.frame_timebase = self.timebase.currentData()
@@ -938,30 +966,77 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.notice.setText("已抓取一帧")
 
         def units(self, channel):
+            """返回 (gain, zero, unit, calibrated)。
+
+            unit 由「显示单位」决定（V/LSB，缺省 V）；V 档又分两种：
+              · 用户在「电压校准…」里勾了实测值 ⇒ calibrated=True（标"已校准"）；
+              · 否则用板级标称量程 0–1 V / 4096 ⇒ calibrated=False（标"标称"）。
+            LSB 档 gain=1/zero=0/calibrated=False。
+            """
+            if self.display_unit(channel) == "LSB":
+                return (1.0, 0.0, "LSB", False)
             prefix = f"calibration/{channel}"
-            return (self.settings.value(prefix + "/gain", 1.0, float),
-                    self.settings.value(prefix + "/zero", 0.0, float),
-                    "V" if self.settings.value(prefix + "/enabled", False, bool) else "LSB")
+            if self.settings.value(prefix + "/enabled", False, bool):
+                return (self.settings.value(prefix + "/gain", NOMINAL_V_PER_CODE, float),
+                        self.settings.value(prefix + "/zero", 0.0, float),
+                        "V", True)
+            return (NOMINAL_V_PER_CODE, 0.0, "V", False)
+
+        def display_unit(self, channel):
+            return self.settings.value(f"unit/{channel}", "V", str)
+
+        def set_display_unit(self, channel, unit):
+            self.settings.setValue(f"unit/{channel}", unit)
+            self.calibrate_button.setText(self.calibrate_button_text(channel))
+            self.update_unit_note(channel)
+            self.draw_scope()
+            if self.record is not None:
+                self.draw_record()
+
+        def calibrate_button_text(self, channel):
+            gain, zero, unit, calibrated = self.units(channel)
+            if unit == "LSB":
+                return "电压校准…（当前显示 LSB）"
+            return "电压校准…" if not calibrated else "电压校准…（已校准）"
+
+        def update_unit_note(self, channel):
+            gain, zero, unit, calibrated = self.units(channel)
+            if unit == "LSB":
+                self.unit_note.setText("当前显示原始码（1 LSB = 1 码）；切到「电压 V」按标称 0–1 V 显示。")
+            elif calibrated:
+                self.unit_note.setText(f"已校准：增益 {gain:.8g} V/码，零点 {zero:.6g} V。")
+            else:
+                self.unit_note.setText(
+                    f"标称量程 0–1 V · 1 码 = {NOMINAL_V_PER_CODE * 1e6:.2f} µV（未按实测校准；"
+                    "可在「电压校准…」填实测增益/零点）。CSV 始终导出原始码。")
 
         def calibrate(self):
             channel = self.frame["ch"] if self.frame is not None and replay else self.channel.currentData()
-            gain, zero, unit = self.units(channel)
+            gain, zero, unit, calibrated = self.units(channel)
             dialog = QtWidgets.QDialog(self)
-            dialog.setWindowTitle(f"CH {channel} 电压校准")
+            dialog.setWindowTitle(f"CH {channel} 电压校准（标称量程 0–1 V）")
             layout = QtWidgets.QFormLayout(dialog)
-            use_volts = QtWidgets.QCheckBox("显示电压")
-            use_volts.setChecked(unit == "V")
-            layout.addRow(use_volts)
+            use_measured = QtWidgets.QCheckBox("使用实测校准值")
+            use_measured.setChecked(calibrated)
+            use_measured.setToolTip("不勾选 = 按板级标称量程 0–1 V 显示（1 码 = 244.14 µV）；"
+                                    "勾选后使用下面填的实测增益/零点。")
+            layout.addRow(use_measured)
             gain_box = QtWidgets.QDoubleSpinBox()
             gain_box.setDecimals(8)
             gain_box.setRange(.00000001, 10)
-            gain_box.setValue(gain if unit == "V" else .00024414)
+            gain_box.setValue(gain if calibrated else NOMINAL_V_PER_CODE)
             layout.addRow("增益（V/码）", gain_box)
             zero_box = QtWidgets.QDoubleSpinBox()
             zero_box.setDecimals(6)
             zero_box.setRange(-100, 100)
-            zero_box.setValue(zero)
+            zero_box.setValue(zero if calibrated else 0.0)
             layout.addRow("0 码对应电压（V）", zero_box)
+            note = QtWidgets.QLabel(
+                f"板级标称：XADC AD11/AD6 量程 0–1 V、12 位码 0..4095\n"
+                f"⇒ 1 码 = {NOMINAL_V_PER_CODE * 1e6:.2f} µV。勾选「使用实测校准值」后才标「已校准」。\n"
+                "CSV 导出始终是原始码。")
+            note.setWordWrap(True)
+            layout.addRow(note)
             buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok
                                                  | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
             buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText("应用")
@@ -971,16 +1046,27 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             layout.addRow(buttons)
             if dialog.exec():
                 prefix = f"calibration/{channel}"
-                self.settings.setValue(prefix + "/enabled", use_volts.isChecked())
-                self.settings.setValue(prefix + "/gain", gain_box.value())
-                self.settings.setValue(prefix + "/zero", zero_box.value())
-                self.draw_scope()
+                measured = use_measured.isChecked()
+                self.settings.setValue(prefix + "/enabled", measured)
+                if measured:
+                    self.settings.setValue(prefix + "/gain", gain_box.value())
+                    self.settings.setValue(prefix + "/zero", zero_box.value())
+                self.settings.setValue(f"unit/{channel}", "V")
+                self.set_choice(self.unit, "V")
+                self.set_display_unit(channel, "V")
                 if self.record:
                     self.draw_record()
 
         def active_units(self, channel):
-            gain, zero, unit = self.units(channel)
+            gain, zero, unit, _calibrated = self.units(channel)
             return (gain, zero, unit) if unit == "V" else (1.0, 0.0, unit)
+
+        def format_amplitude(self, value, unit):
+            """读数的量纲格式化：V 档按 mV/V 自动选（0.196 V → 「196 mV」）。"""
+            value = float(value)
+            if unit == "V":
+                return f"{value * 1e3:.4g} mV" if abs(value) < 1 else f"{value:.4g} V"
+            return f"{value:.5g} LSB"
 
         def update_trigger_line(self):
             gain, zero, unit = self.active_units(self.channel.currentData())
@@ -1020,7 +1106,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.set_amplitude_label(self.wave, unit)
             for index in range(1, self.amplitude.count()):
                 division = self.amplitude.itemData(index)
-                text = f"{division * gain:.4g} {unit}/格"
+                text = self.format_amplitude(division * gain, unit) + "/格"
                 if self.amplitude.itemText(index) != text:
                     self.amplitude.setItemText(index, text)
             calibrated = np.asarray(values) * gain + zero
@@ -1042,8 +1128,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.wave_fill.setVisible(bool(envelope))
             self.fit_amplitude(self.wave, calibrated, self.amplitude.currentData(), gain)
             self.readings["频率"].setText(scope.fmt_si(hz) if hz else "—")
-            self.readings["峰峰值"].setText(f"{np.ptp(calibrated):.5g} {unit}")
-            self.readings["平均值"].setText("—" if envelope else f"{np.mean(calibrated):.5g} {unit}")
+            self.readings["峰峰值"].setText(self.format_amplitude(np.ptp(calibrated), unit))
+            self.readings["平均值"].setText("—" if envelope
+                                            else self.format_amplitude(np.mean(calibrated), unit))
             fs_note = "（模拟）" if sim else "（名义）" if model.fs_source == "nominal" else ""
             self.readings["采样率"].setText(scope.fmt_si(fs, "Sa/s") + fs_note)
             points = f"{len(values) // 2} 桶包络" if envelope else f"{len(values):,} 点"
@@ -1090,10 +1177,11 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             a, b = [min(len(values) - 1, max(0, round(cursor.value() * self.frame_fs + self.display_origin)))
                     for cursor in self.cursors]
             gain, _, unit = self.active_units(self.frame["ch"])
+            delta = self.format_amplitude((values[b] - values[a]) * gain, unit)
             self.cursor_label.setText(f"A  {(a - self.display_origin) / self.frame_fs * 1000:.3f} ms"
                                       f"      B  {(b - self.display_origin) / self.frame_fs * 1000:.3f} ms"
                                       f"      Δt  {abs(b - a) / self.frame_fs * 1e6:.1f} µs"
-                                      f"      Δ幅度  {(values[b] - values[a]) * gain:+.4g} {unit}")
+                                      f"      Δ幅度  {delta}")
 
         def toggle_fft(self, enabled):
             self.spectrum.setVisible(enabled)
@@ -1148,10 +1236,14 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.start(self.record_workflow(trigger), "深记录采集")
 
         def record_settings(self, trigger):
+            channel = self.channel.currentData()
+            gain, zero, unit, calibrated = self.units(channel)
             return {"source": "simulation" if sim else "board", "firmware": dict(self.version),
                     "capture_mode": "triggered" if trigger else "forced",
                     "edge": self.record_edge.currentData(), "level_code": self.record_level.value(),
-                    "captured_at": scope.iso_now(), "calibration": self.active_units(self.channel.currentData())}
+                    "captured_at": scope.iso_now(), "calibration": (gain, zero, unit),
+                    "display": {"unit": unit, "volts_per_code": gain, "zero_volts": zero,
+                                "calibrated": calibrated}}
 
         def record_workflow(self, trigger):
             count = self.depth.currentData() // RECORD_FRAME

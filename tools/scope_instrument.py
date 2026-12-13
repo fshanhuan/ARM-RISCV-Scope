@@ -1045,6 +1045,12 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if self.action == "正在读取设备状态":
                 self.board_ready = False
                 self.connection_label.setText("板卡未响应")
+                if isinstance(transport, scope.MailboxTransport) and \
+                        getattr(transport, "_addr_source", None) == "capture":
+                    # 真板踩过：重下固件后 .data 里的邮箱地址会搬家，继续用旧抓包
+                    # 就是往错误地址 mwr，板子一条命令都不回。这里把排查方向说清楚。
+                    detail += ("（邮箱地址取自抓包文件；若板子重编/重下过固件，地址会变——"
+                               "请在数据源中选择本次启动的抓包，或复位板子让界面从 banner 自动抓地址）")
             self.notice.setText(f"{self.action or '操作'} · {detail}")
             self.update_controls()
 

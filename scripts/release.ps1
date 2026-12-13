@@ -534,7 +534,7 @@ $evidenceMap = @{
     'core_v18'  = '上板记录 §35'
     'core_v19'  = '上板记录 §36'
     'core_v20'  = '上板记录 §37'
-    'core_v21'  = '上板记录 §39'
+    'core_v21'  = '上板记录 §38'
 }
 
 if ($PrintRow) {

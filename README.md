@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v1.14.1 · core_v20：B 档删掉 ARM→DRAM 死路径；PC 上位机补丁；产品命令 18 条）
+# EES331 示波器 / 记录仪（v1.15.0 · core_v21：深存储写使能解耦；REC/DEEPWIN 触发前后回看；PC 1.15.0；产品命令 20 条）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -33,7 +33,7 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态（v1.14.1）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
+**当前诚实状态（v1.15.0）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
 AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，v1.1.0 叠加
 **J1 全深度 min/max 包络**（`FMT 6`，软核读口），v1.2.0 把 **`BODE` 点数上限做到 256**
 （纯固件），v1.3.0 换新位流 **`core_v12`**：**P0-1 判据修正**（`rvz` 三态）、
@@ -59,13 +59,30 @@ v1.3.1 是**纯固件补丁**（位流 `core_v12` 一个字节没变）：`BODE 
 2 个字节）：口径收成一份**结项说明**，修掉本文件与 `QUICKSTART` 里手打的旧数字，并重跑四层验证
 （47 门禁 / 485 宿主 / 25+3 上板）。
 **接手先读 [`docs/结项_最终交付.md`](docs/结项_最终交付.md)**（交付物、四个数字、已知限制、M 清单）；
-下一轮任务表在 [`docs/交接_v1.14.0_与_后续计划.md`](docs/交接_v1.14.0_与_后续计划.md) §5（当前唯一入口）。
+下一轮任务表在 [`docs/交接_v1.15.0_与_后续计划.md`](docs/交接_v1.15.0_与_后续计划.md) §5（当前唯一入口）。
 
 **v1.6.0 把 DAC 这条链冻结了**：产品是**示波器**（看外部信号），不是"自己发信号"的仪器 ⇒
 `AWG` / `BODE` 扫频 / 依赖 AWG 自证的 ETS 路径**移出产品范围与上板门槛**；代码、RTL、寄存器、
 判据**一条不删**（`-Only B/C/E` 仍可整跑）。上板回归完整跑法当时 **25 条**、产品门槛 **17 条**
 （今天的口径分别是 **21 / 13**）+ 段 F 3 条。意义：唯一"中高"风险（ETS 2×/3× 压缩）
 随这条链一起移出产品范围。详见 [`docs/冻结_DAC_v1.6.0.md`](docs/冻结_DAC_v1.6.0.md)。
+
+**v1.15.0 换颗新位流 `core_v21`：深存储写使能解耦（`DEEP_FEED`）+ 固件 `REC`/`DEEPWIN` + PC 触发前后回看。**
+`board/xadc_sampler.sv` 新增**只给深存储用**的 `deep_wr/deep_wdata`（判决式
+`run && 抽取相位命中 && (!trig_en || fired || trig_open)`，**不含** FIFO `!full`、**不含**块门控），
+`board_top_ps_rec` 把 `deep_mem.wr_en/wr_data` 改接它们 ⇒ **FIFO 满 / `PROD 2` 块收满期间深存储照写**
+（旧行为是"FIFO 停、深存储一起停"，录满整环必须全程排空 FIFO）；FIFO 那一路（含 W7 弹出 tap）**一个字没动**。
+`RTL_CAPS` 核心号 20→**21**（`0x0000_151F`，**bit2 首次置 1 = `DEEP_FEED`**，旧计划给 R14 但从未实现）。
+固件 **1.15.0** 加两条命令：**`REC <n> [t] [w]`**（默认**非阻塞**武装深记录、不发帧，之后看 `STAT rec=`）、
+**`DEEPWIN <start> <len>`**（从**已冻结**记录按窗回读，一次 ≤8192 点/8 帧，帧型 = `FMT 1` LE16）；
+`STAT` 行尾追加 `rec=<armed>/<warm>/<done>/<early>/<trig>`。命令表 **23 条（产品 20 条）**。
+PC **1.15.0**：示波器页「包络预览（ENV 1）」默认开（≈22 fps）；深记录页「触发记录」= 非阻塞 `REC`
+→ 轮询 `STAT rec=` → done 后 `FMT 6 + CAP` 包络概览 → 视口防抖 `DEEPWIN` 取原始点（双层渲染）→
+「取消武装」/「连续触发记录」/「导出当前视口」/「导出原始记录（≈23 s）」；**老固件（fw<1.15 或 REC 回 404/501）自动回退**老 `PRE+CAP` 流程。
+**判据**：离线门禁 **47 项**、host **536 ok**、上板回归默认 **24 条**（`-SkipFrozen` 产品门槛 **16 条** =
+A5+D5+G3+**H3**，`-Only F` 另 3 条）；上板新增 **H 段**（`REC`/`DEEPWIN`/`STAT rec=` 3 条，判据在
+`diag/verify_rec_deepwin.py`）。详见 [`CHANGELOG.md`](CHANGELOG.md) v1.15.0 段与
+[`docs/上板记录_v1.md`](docs/上板记录_v1.md) §38。
 
 **v1.14.0 换颗新位流 `core_v20`：B 档删掉「ARM → DRAM」的 AXI 死路径。**
 RTL 只改 `board/board_top_ps_rec.sv` 的 `AXIL_EN` **1→0**（DRAM 不再走 `dram_shared` 的 AXI 借用口，
@@ -104,7 +121,7 @@ PC 端首次交付 **Windows 安装包**（Release **第二附件**，`EES331-Sc
 IROM word 4096..4127 的 staging（v1.11.0 坑 #11 至此关闭）。产品固件第一次裁掉 `BODE`/`FEATX`
 （→ `404 no_such_cmd`），**`AWG`/`DAC` 故意保留**——上板 D 段真触发判据用 `AWG 1 200 128 sq`
 当确定沿激励（v1.12.0 第一版把 AWG 也裁了，结果 D.2/D.3 空抓，所以 AWG 必须留）；
-**产品命令表 18 条**（全量设备固件与测试固件仍 **21 条**）。另有 T4b 退役 20 个悬空工具（106,269 B）、
+**产品命令表 **18** 条（v1.12.0 当时；全量设备固件与测试固件仍是 **21** 条）。另有 T4b 退役 20 个悬空工具（106,269 B）、
 T6 三条相位敏感判据允许重采≤3 次（**判据不放松**）、M.4 门禁墙钟 12 min→**9 min 50 s**。
 **判据没变**：47 / 485 / 13+3 / 21。详见 [`CHANGELOG.md`](CHANGELOG.md) v1.12.0 段。
 
@@ -171,8 +188,9 @@ powershell -NoProfile -File scripts\offline_gate.ps1
 ```
 
 > 上板回归一条命令：`powershell -NoProfile -File scripts\board_regress.ps1` —— 刷板 +
-> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器**共 **21 条判据**（`PASS (21 checks)`；A5+B4+C3+D5+E1+G3；需要**全量设备固件** `-Elf sw\build\v1\scope_v1_full.elf`；`-Only F` 另加整环真触发 3 条；`-SkipFrozen` 的产品门槛是 **A5+D5+G3 = 13 条**，用产品固件）。
-> 需要板子与串口，位流/ELF 由脚本自己烧（缺省就是 `core_v20`）；**不进离线门禁**，理由见
+> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器 / H REC+DEEPWIN**共 **24 条判据**（`PASS (24 checks)`；A5+B4+C3+D5+E1+G3+**H3**；需要**全量设备固件** `-Elf sw\build\v1\scope_v1_full.elf`；`-Only F` 另加整环真触发 3 条；`-SkipFrozen` 的产品门槛是 **A5+D5+G3+H3 = 16 条**，用产品固件）。
+> 需要板子与串口，位流/ELF 由脚本自己烧（**v1.15.0 要求 `core_v21` 三件套**；
+> `board_regress.ps1` 的缺省值已切 `core_v21`，若你手上是旧脚本就显式传 `-Bit/-Ps7/-BitTag`）；**不进离线门禁**，理由见
 > [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §22.6。
 
 证据与细节：[`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)（交付结论）、
@@ -217,7 +235,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `sim/` `msim/` `wave/` | testbench、ModelSim 运行目录、黄金波形 | Apache-2.0 |
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
-| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + **21 条判据**，缺省三件套 = core_v20）、`offline_gate.ps1`（离线门禁 **47 项**）、`release.ps1`（打包，含 PC 安装包第二附件 `-PcInstaller`） | MIT |
+| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + **24 条判据**，v1.15.0 要显式传 `core_v21` 三件套）、`offline_gate.ps1`（离线门禁 **47 项**）、`release.ps1`（打包，含 PC 安装包第二附件 `-PcInstaller`） | MIT |
 | `docs/` | 寄存器表、协议、决策记录；**先看 [`docs/README.md`](docs/README.md)（文档索引）与 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)（三条命令）**；`docs/_legacy_11-22/` 是上一版文档（**只读**）。提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
@@ -258,29 +276,38 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 ### PC 上位机（Windows 安装包，无板也能试用）
 
-Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.14.1-x64.exe`（附 `.sha256`，
-**不进主 zip**）。装好后从开始菜单打开「EES331 示波器」，选「模拟演示」即可无板看波形、拖游标、
+Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.15.0-x64.exe`（附 `.sha256`，
+**不进主 zip**；源码 `APP_VERSION="1.15.0"`，由 `scripts\build_scope_installer.ps1` 构建）。装好后从开始菜单
+打开「EES331 示波器」，选「模拟演示」即可无板看波形、拖游标、
 算 FFT、导出 CSV / 截图；连板选「连接板卡 · USB-JTAG 与串口」，可勾选「FPGA 未配置时自动下载」
 （软件检查 FPGA 的 `DONE`，确认未配置才经 XSDB 下位流 + ARM 固件）；「显示同步」把周期波形的
-上升沿对齐画面起点；「深记录」页做单次触发/全览包络，并能把 CSV+包络+抓包+截图+设置存进同一目录。
+上升沿对齐画面起点；示波器页「包络预览（ENV 1）」**默认开**（桶级 min/max，预览 ≈22 fps；
+包络帧下平均值/RMS/频率显示「—」，切频谱/测量前自动发 `ENV 0`）。
+「深记录」页做**触发记录/触发前后回看**：`REC <n> t` 非阻塞武装 → 每 ≈200 ms 轮询 `STAT rec=` →
+done 后 `FMT 6 + CAP` 包络概览 + 触发竖线 → 视口缩放/平移防抖 100 ms 用 `DEEPWIN` 取原始样点
+（底层包络带 + 上层折线双层渲染）；另有「连续触发记录」「取消武装」「导出当前视口」
+「导出原始记录（慢，约 23 s）」；仍可把 CSV+包络+窗口+抓包+截图+设置存进同一目录。
+**老固件（fw<1.15 或 `REC` 回 404/501）自动回退**到原 `PRE+CAP` 流程并提示。
 回放 `.bin` 抓包或连板（JTAG 邮箱 / PL UART）见
 [`tools/windows/UserGuide.txt`](tools/windows/UserGuide.txt)；源码跑法 `python tools\scope_serial.py --sim`。
-连板用的是交付产品固件（`fw=1.14.0`，**18 条命令**）：`RVLOAD`/`BODE`/`FEATX` 回 404，
+连板用的是交付产品固件（`fw=1.15.0`，**20 条命令**）：`RVLOAD`/`BODE`/`FEATX` 回 404，
 `AWG`/`DAC` 保留；命令栏按板卡 `HELP` 的列表用，别假设那三条存在。
 
 常用串口命令（`\n` 结尾，≤64 字节，回复以 `# ` 开头；下表按 `sw/ps/scope_v1.c` 的
-`CMDS[]` 顺序共 **21 条**）：
+`CMDS[]` 顺序共 **23 条**）：
 
-> ★ **v1.12.0 起产品固件只有 18 条**：`RVLOAD` / `BODE` / `FEATX` 三条不在产品构建里
+> ★ **v1.12.0 起产品固件只有 20 条**：`RVLOAD` / `BODE` / `FEATX` 三条不在产品构建里
 > （回 `# ERR 404 no_such_cmd (try HELP)`），**`AWG` / `DAC` 保留**（上板 D 段真触发判据
 > 要用 `AWG 1 200 128 sq` 当"确定沿"激励）。**全量设备固件**（板级冻结区 B/C/E 回归、完整
-> 21 条整跑）与**测试固件**（`-Host`，485 条判据）仍是全 **21 条**。
+> 23 条整跑）与**测试固件**（`-Host`，536 条判据）仍是全 **23 条**。
+> ★ `REC` / `DEEPWIN` 是 v1.15.0 新增的**两条**，插在 `PRE` 之后、`PROD` 之前
+> （`HELP` 行序 = `CMDS[]` 顺序；`diag/accept.py` 的 `CMD_COUNT` 同值 23）。
 
 | # | 命令 | 作用 |
 |---|---|---|
 | 1 | `HELP` | 列出命令表 |
 | 2 | `VER` | fw/bit/xdc 版本三元组 |
-| 3 | `STAT` | 一行给出全部状态 |
+| 3 | `STAT` | 一行给出全部状态（v1.15.0 起行尾多 `rec=<armed>/<warm>/<done>/<early>/<trig>`） |
 | 4 | `PLCHK` | PL 活着没：SYS_ID/SYS_VER + ADC 链 |
 | 5 | `PLCLK` | FCLK0/SLCR 的 `clk/act/div/sel`（`+ TICK <ms>` 量窗口） |
 | 6 | `RATE <1..256>` | 采样率分频 |
@@ -293,14 +320,18 @@ Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.14.
 | 13 | `MEAS` | 窗内 min/max/vpp/mean |
 | 14 | `FFT [128\|256\|512\|1024]` | 定点 FFT 峰值/THD |
 | 15 | `PRE <0..127>` | 预触发 n 帧、连续出 n+1 帧（`0` = 等一次触发再取一帧；`FMT 4` 下是深存储的 pre = n×1024，`127` = **整环 131072**） |
-| 16 | `PROD <0\|1\|2>` | 连续出帧；`2` = 触发 + 块门控 |
-| 17 | `DAC <0..255>` | 软件 DAC（清 `REC_DDS` 与使能） |
-| 18 | `AWG <hz> [amp] [off] [shape]` | DDS 波形：`0-3` / `sin` / `tri` / `sq` / `saw`。**产品固件保留**（冻结区命令，不作产品承诺；但 D 段真触发判据靠它给确定沿） |
-| 19 | `BODE [points]` / `BODE <n> auto` / `BODE auto` | 扫 AWG->FFT：ARM 路径点数 **4..256**（默认 12 点档案频点，扫频期间通道被占 ≈9.4 s）；**`auto` 子模式交给 PL 扫频器**（arm **≤5 ms 返回**、`BODE auto` 取表，不占命令通道；`a=` 只有幅值、没有相位）；**扫完交还软件 DAC**。**v1.12.0 起产品固件里没有 `BODE`（404）**，全量设备固件仍有 |
-| 20 | `RVLOAD [deep\|dispatch\|hex…]` | **（产品固件 404）** 写 IROM 并启动 RV 软核。词源：无参 = 内置载入镜像（`FEATX` 要用它）、`deep` = 深包络镜像、**`dispatch` = 常驻分派器**（装一次之后换功能只写 `idx79` 任务字，见 [`docs/协议_v1.md`](docs/协议_v1.md) §2.5-20.1）、`hex…` = 自测。**`zip` 自 v1.4.1 退役**（回 `501` 并指路）。★ 全量设备固件仍有它，但 IROM 只有 **2048 字**（>2048 字的装载会回卷）⇒ **别当真装载通道用** |
-| 21 | `FEATX` | **（产品固件 404）** 软核 10 项特征与 ARM 比对（打 mismatch）。**只在内置载入镜像（`featver=0x46540001`）下成立**：其它镜像下在写 IROM 之前就回 `501`（v1.4.1 起） |
+| 16 | **`REC <0..127> [t] [w]`** | **（v1.15.0 新）** 武装一次深记录：默认**非阻塞**（立即回 `armed=1 pre=… post=1024 mode=… done=0 trig=0`、**不发帧**）；`t` = 等真硬件触发；`w` = 阻塞等到 done 并回一行 `armed=0 … done=1 n=… frames=… trig=… ms=… early=…`。需要 `RTL_CAPS.bit2 = DEEP_FEED`（`core_v21`）才支持非阻塞；老位流不带 `w` 回 `501 not_impl (nonblocking arm needs core_v21)`、带 `w` 退回"边排空边等"。`STOP` 可中止未 done 的武装 |
+| 17 | **`DEEPWIN <start> <len>`** | **（v1.15.0 新）** 从**已冻结**的记录按窗回读：`0 ≤ start < n`、`16 ≤ len ≤ 8192`、`start+len ≤ n`；回 `⌈len/1024⌉` 帧（`FMT 1` LE16，最后一帧可部分）+ 收尾 `# DEEPWIN start=… len=… n=… frames=… first_seq=…`。窗口可平移反复读；没冻结回 `500`、老位流 `501` |
+| 18 | `PROD <0\|1\|2>` | 连续出帧；`2` = 触发 + 块门控 |
+| 19 | `DAC <0..255>` | 软件 DAC（清 `REC_DDS` 与使能） |
+| 20 | `AWG <hz> [amp] [off] [shape]` | DDS 波形：`0-3` / `sin` / `tri` / `sq` / `saw`。**产品固件保留**（冻结区命令，不作产品承诺；但 D 段真触发判据靠它给确定沿） |
+| 21 | `BODE [points]` / `BODE <n> auto` / `BODE auto` | 扫 AWG->FFT：ARM 路径点数 **4..256**（默认 12 点档案频点，扫频期间通道被占 ≈9.4 s）；**`auto` 子模式交给 PL 扫频器**（arm **≤5 ms 返回**、`BODE auto` 取表，不占命令通道；`a=` 只有幅值、没有相位）；**扫完交还软件 DAC**。**v1.12.0 起产品固件里没有 `BODE`（404）**，全量设备固件仍有 |
+| 22 | `RVLOAD [deep\|dispatch\|hex…]` | **（产品固件 404）** 写 IROM 并启动 RV 软核。词源：无参 = 内置载入镜像（`FEATX` 要用它）、`deep` = 深包络镜像、**`dispatch` = 常驻分派器**（装一次之后换功能只写 `idx79` 任务字，见 [`docs/协议_v1.md`](docs/协议_v1.md) §2.5-20.1）、`hex…` = 自测。**`zip` 自 v1.4.1 退役**（回 `501` 并指路）。★ 全量设备固件仍有它，但 IROM 只有 **2048 字**（>2048 字的装载会回卷）⇒ **别当真装载通道用** |
+| 23 | `FEATX` | **（产品固件 404）** 软核 10 项特征与 ARM 比对（打 mismatch）。**只在内置载入镜像（`featver=0x46540001`）下成立**：其它镜像下在写 IROM 之前就回 `501`（v1.4.1 起） |
 
-> `STOP` = `PROD 0`、`EDGE` = `TRG`、`FMT` = `ENV` 是别名，不占 21 条名额（产品固件 18 条时也不占）。
+> `STOP` = `PROD 0`、`EDGE` = `TRG`、`FMT` = `ENV` 是别名，不占 23 条名额（产品固件 20 条时也不占）。
+> ★ `REC` 的 `t`/`w` 与 `PRE` 的预触发语义**互不影响**（`REC` 不读也不写 `g_pre`）；`DEEPWIN` 的
+> `n` 从 `idx70 depth` 反推（0 = 满环 131072）。完整契约见 [`docs/协议_v1.md`](docs/协议_v1.md) §2.5-22/23。
 
 > `tools/`、`diag/`、`sw/` 下的脚本与固件由并行子任务产出；如果某个文件
 > 还不存在，说明对应子任务尚未合入，CI 里这些步骤会自动跳过。
@@ -329,9 +360,10 @@ Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.14.
 
 ---
 
-## 当前状态 —— **v1.14.1**
+## 当前状态 —— **v1.15.0**
 
-一条能用的示波器产品线（**v1.14.1 = v1.14.0 + PC 上位机冷启动修复（位流/固件不变）**；v1.14.0 = v1.13.0 + B 档删掉 ARM→DRAM 死路径（`core_v20`，功能零变化）；
+一条能用的示波器产品线（**v1.15.0 = v1.14.1 + 深存储写使能解耦（`core_v21`）+ 固件 `REC`/`DEEPWIN` + PC 触发前后回看**；
+v1.14.1 = v1.14.0 + PC 上位机冷启动修复（位流/固件不变）；v1.14.0 = v1.13.0 + B 档删掉 ARM→DRAM 死路径（`core_v20`，功能零变化）；
 v1.13.0 = v1.12.0 + M.3 `FEATX` 走任务字（`core_v19`）+ M.7 `PLCLK RT` + PC 安装包/GUI 联调 + T4c/M.5/M.6；
 v1.12.0 = v1.11.0 + IROM 2048（`core_v18`）+ 产品固件裁冻结区 + T4b + T6 + M.4；
 v1.11.0 = v1.10.0 + T3 存储收缩（`core_v17`）+ T4 仓库清理；
@@ -341,56 +373,67 @@ v1.3.2 = v1.3.0 + `core_v13`；v1.3.0 = v1.2.0 + P0-1/P2-5/J2-B；v1.2.0 = v1.1.
 v1.1.0 = v1.0.0 + J1）：
 采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 + 深存储 + PL 软核帧压缩 +
 **J1 全深度 min/max 包络（现在真的能整环）** + **BODE 256 点（ARM 逐点扫 / PL 后台扫两种）**
-+ **v1.4.0 的软核常驻（不停核换功能）** + 上位机可调参，在三通道与两条串口上都有真板证据。
++ **v1.4.0 的软核常驻（不停核换功能）** + **v1.15.0 的触发前后回看（`REC`/`DEEPWIN`）** + 上位机可调参，
+在三通道与两条串口上都有真板证据。
 **产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**；版本变更见 [`CHANGELOG.md`](CHANGELOG.md)；
-下一轮入口见 [`docs/交接_v1.14.0_与_后续计划.md`](docs/交接_v1.14.0_与_后续计划.md)。
+下一轮入口见 [`docs/交接_v1.15.0_与_后续计划.md`](docs/交接_v1.15.0_与_后续计划.md)。
 
 > ★ 下面这些条目写的是 **v1.3.x 时代的实测数字**（功能一个都没退：v1.4.x 只加不减），
 > 其中"位流/固件身份、门禁条数、上板条数、`RVLOAD zip`、`rvz` 判据名"这几处已按
-> **v1.14.0** 更新；要看 v1.4.x–v1.14.0 到底加了什么，看 [`CHANGELOG.md`](CHANGELOG.md) 的前几节。
+> **v1.15.0** 更新；要看 v1.4.x–v1.15.0 到底加了什么，看 [`CHANGELOG.md`](CHANGELOG.md) 的前几节。
 
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_v20/.../impl_1/soc_min_wrapper.bit`（**v1.14.0 当前板上这颗**：
-  `IROM_WORDS` **2048** / `DRAM_WORDS` **8192** 不变，含 W3+W4+W5A+W7；RTL 只改 `AXIL_EN`（DRAM 的
-  AXI 借用口关掉）与 `RTL_CAPS` 核心号，BD 同步摘掉 `SEG_DRAM`），sha256
-  `086CDA1F6D873D522EE51730AB6373AA249CDAEC01A155CDD33B1C766195A3BF`，
-  **WNS 1.309 / WHS 0.007 / 0 failing，DRC 62 条全 Warning / 0 Error**；表里的 WNS/WHS
-  已扣掉我们加的 UU（0.300/0.100），**真实余量 setup 1.609 / hold 0.107 ns**。时序门仍是
+- 位流 `artifacts/core_v21/.../impl_1/soc_min_wrapper.bit`（**v1.15.0 当前板上这颗**：
+  `IROM_WORDS` **2048** / `DRAM_WORDS` **8192** 不变，含 W3+W4+W5A+W7 + `DEEP_FEED`；RTL 改
+  `xadc_sampler` 的深存储专用写使能/数据（`deep_wr/deep_wdata`）、`board_top_ps_rec` 把
+  `deep_mem.wr_en/wr_data` 改接它们、`RTL_CAPS` 核心号 20→21），sha256
+  `A9347C87886253C5120F3CBCB4E0BCDC571426C9198B903C7DEDD016E3C528BB`（4,045,691 B，
+  2026-12-14 01:06:41 出位流），**WNS 1.825 / WHS 0.008 / 0 failing，DRC 62 条全 Warning / 0 Error**；
+  表里的 WNS/WHS 已扣掉我们加的 UU（0.300/0.100），**真实余量 setup 2.125 / hold 0.108 ns**。时序门仍是
   **`WNS ≥ 0.30` 且 `WHS ≥ 0.00`**（= 真实 hold ≥0.10 ns，即"保留 100 ps 之后不许负"）。
-  LUT **38,229** / FF **30,455** / BRAM **76.5**（RAMB36 76 + RAMB18 1）/ DSP 15；
-  `RTL_CAPS` 核心号 20（`0x0000_141B`）。
-  上一颗 `core_v19`（v1.13.0）WNS 0.983 / WHS 0.026（真实 1.283/0.126）、BRAM 76.5；
+  LUT **38,262**（71.92%）/ FF **30,464**（28.63%）/ BRAM **76.5**（RAMB36 76 + RAMB18 1）/ DSP 15；
+  `RTL_CAPS` 核心号 21（`0x0000_151F`，**bit2 = `DEEP_FEED`**）。
+  上一颗 `core_v20`（v1.14.0/v1.14.1）WNS 1.309 / WHS 0.007（真实 1.609/0.107）、LUT 38,229 / FF 30,455；
+  `core_v19`（v1.13.0）WNS 0.983 / WHS 0.026（真实 1.283/0.126）、BRAM 76.5；
   `core_v18`（v1.12.0）WNS 2.461 / WHS 0.025（真实 2.761/0.125）、BRAM 76.5
-  （WNS 变化是布局布线波动 + 删掉的负载路径，不单独当优化指标）；`core_v17`（v1.11.0）WNS 1.846 / WHS 0.018、BRAM 82.5；
+  （WNS 变化是布局布线波动 + 负载变化，不单独当优化指标）；`core_v17`（v1.11.0）WNS 1.846 / WHS 0.018、BRAM 82.5；
   `core_v16`（v1.7.0–v1.10.0）WNS 2.709 / WHS 0.026（真实 3.009/0.126）、BRAM 114.5；
   `core_v13`（v1.3.2）是 A1 深触发的位流；`core_v12`（2.108/0.017，真实 2.408/0.117）
   是 v1.3.0/v1.3.1 那颗；`core_v11`（0.631/0.026）是 v1.1.0/v1.2.0 共用那颗 —— 都只作历史对照
-- 固件 **v1.14.0**（产品构建 `-ProdMin`）**`fw=1.14.0 bit=core_v20 xdc=v1`**，ELF sha256
-  `D86CBB56AB690CC6E77EBED34A576F7ADDEC06BC16867C58AB51684AEF33FD71`（**189,792 B**，
-  `text 40,164 / data 72 / bss 29,392`，总 69,628），**产品命令表 18 条**
-  （`RVLOAD`/`BODE`/`FEATX` → `404 no_such_cmd`；`AWG`/`DAC` 保留）；host 自测 **485 ok / 0 fail**
-- 全量设备固件（**不随 Release 交付**，只给板级冻结区 B/C/E、完整 21 条整跑与 `FEATX` 用）：
+- 固件 **v1.15.0**（产品构建 `-ProdMin`）**`fw=1.15.0 bit=core_v21 xdc=v1`**，ELF sha256
+  `6D55BE95AC8C34EB68E6DCB4FB7974941D5A95D8CD9F0943F06D9EDC92C13E2E`（**204,528 B**），
+  **产品命令表 20 条**
+  （`RVLOAD`/`BODE`/`FEATX` → `404 no_such_cmd`；`AWG`/`DAC` 保留；新增 `REC`/`DEEPWIN`）；
+  host 自测 **536 ok / 0 fail**
+- 全量设备固件（**不随 Release 交付**，只给板级冻结区 B/C/E、完整 23 条整跑与 `FEATX` 用）：
   `sw\build\v1\scope_v1_full.elf`，sha256
-  `8A1B56A6FB4DAC153B1F2316F010ED0A7D263BAC602723ADC7B87836CE9FF424`
-  （**220,744 B**，`text 53,740 / data 72 / bss 40,392`），21 条命令。
+  `CC3E7DC45BF858EC656FBCB49E3F9DA8837E76E4EAE23FE03E7E1EE11CAB869C`
+  （**235,500 B**），23 条命令。
   ★ 它的 `RVLOAD` 在 IROM 2048 下**不能当真装载通道**（>2048 字会回卷）。
-- 测试固件（`-Host`，21 条全量）：host 自测 **485 ok / 0 fail**（与上面同一组判据，逐位保留）
-- **PC 安装包（v1.14.1）**：Release **第二附件** `EES331-Scope-Setup-1.14.1-x64.exe`
-  （40,759,593 B，sha256 `ebc5eaecba1f2c4402add87170183983c385ede4e47d244e647ac248c417b706`，附 `.sha256`；
-  **不进主 zip**）；装完选「模拟演示」
-  即可无板看波形/导出。源码跑法 `python tools\scope_serial.py --sim`；无人值守发命令
-  `--auto-cmd`（GUI 原来没有自动发命令入口）。**未代码签名**（SmartScreen 会提示未知发布者）。
+- 测试固件（`-Host`，23 条全量，`sw\build\v1\scope_host_test.exe` 376,320 B，
+  sha256 `0EDCA62A8D35BBE2402A3A67320CFFC12C95E6C74AC47DD6E081C21F05B249F7`）：
+  host 自测 **536 ok / 0 fail**（与上面同一组判据，逐位保留）
+- **PC 上位机 1.15.0**（`APP_VERSION="1.15.0"`）：Release **第二附件**
+  `EES331-Scope-Setup-1.15.0-x64.exe`（+ `.sha256`；**不进主 zip**，由
+  `scripts\build_scope_installer.ps1` 构建，sha256/大小在构建后写进 `dist\*.sha256` 与 Release 页）；
+  装完选「模拟演示」即可无板看波形/导出。源码跑法 `python tools\scope_serial.py --sim`；无人值守发命令
+  `--auto-cmd`。GUI 本版改动：包络预览默认开、触发记录 → 包络概览 → `DEEPWIN` 视口细节、
+  取消武装/连续触发记录、老固件回退。**未代码签名**（SmartScreen 会提示未知发布者）。
+  本版 GUI 自测：`tools/test_scope_instrument.py` **10/10**、`tools/gui_smoke.py` **108/108**、
+  无头驱动 demo **45/45** / board **19/19** / legacy **5/5** / replay **4/4** / replay_saved **2/2**
+  （脚本在 `artifacts/gui_check/`，**不进** 47 项离线门禁）。
 - **v1.4.1 只改了固件/工具（位流一个字节没变）**：RVZ 也走任务字（`rv_img_zip_mode()` 的
   2 号模式：arm → 这一帧弹完 → 写 `idx79` → 等 ACK done）、**`RVLOAD zip` 退役**（回 501 指路，
   一次腾 5,120 B OCM ⇒ `_irq_stack_top` 0x19CA0→0x18AF0、真实余量 864 B→**1,296 B**）、
   `STAT denv=` 三态（`none`/`img`/**`dispatch`**）、`FEATX` 前置判据（错的镜像下 501 且不写 IROM）；
   另外新增 `tools/verify_rvz.py`（FMT 3 帧的独立解码判据），`board_regress` 段 G 4→**6** 条
-- 固件 **v1.4.1 / 21 条命令 = 契约上限**（v1.12.0 起**产品构建只 18 条**，全量设备/测试构建仍 21 条；含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
+- 固件 **v1.4.1 / 21 条命令 = 当时的契约上限**（产品构建现在只 20 条（v1.12.0–v1.14.x 是 18 条），
+  全量设备/测试构建仍 **23 条**（v1.15.0 起；此前 21 条）；含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
   `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.4.1 bit=core_v15 xdc=v1`**
   （ELF sha256 `2A04D56F0C59EFA0D67847DFB03FE9E13C18862F2AAA3282E969B103EC8A7472`，
-  `text 55,840 / data 76 / bss 46,480`），host 自测 **485 ok / 0 FAIL**
+  `text 55,840 / data 76 / bss 46,480`），host 自测 485 ok / 0 FAIL（v1.4.1 当时）
 - **P0-1 判据修正（v1.3.0 最值钱的一处，v1.4.1 又扩了一档）**：`rvz` 判据从"只看位流有没有 W7"
   改成三态 `NONE`/`NOIMG`/`READY`；v1.4.1 起这个函数叫 **`rv_img_zip_mode()`**
   （`0` = 压不了 / `1` = 内置 zip 镜像自轮询 `idx32` / `2` = 常驻分派器投 `task 1`，还要 `RTL_CAPS.bit4`）。

@@ -3,6 +3,90 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.15.0] - 2026-12-14
+
+**深存储写使能解耦（`DEEP_FEED`，换位流 `core_v21`）+ 触发前后回看（固件 `REC`/`DEEPWIN` + PC 1.15.0）。**
+三处 RTL 改动把"深存储写使能"从 FIFO 的 `do_wr`（含 `!full` 与块门控）里拆出来：
+`board/xadc_sampler.sv` 新增只给深存储用的 `deep_wr/deep_wdata`（判决式
+`run && 抽取相位命中 && (!trig_en || fired || trig_open)`，**不含** FIFO `!full`、**不含**块门控；
+另开独立抽取相位 `deep_ph`），`board_top_ps_rec.sv` 把 `deep_mem.wr_en/wr_data` 改接它们，
+`board/rec_mmio.sv` 的 `RTL_CAPS` 核号 **20→21** 并**首次置 bit2 = `DEEP_FEED`**（`0x0000_151F`）。
+FIFO 那一路（含 W7 弹出 tap）**一个字没动** ⇒ 不接新线的 13 套老 TB 逐拍不变。
+**固件 1.15.0** 加 **`REC <n> [t] [w]`**（默认非阻塞武装、不发帧、不排空 FIFO）与
+**`DEEPWIN <start> <len>`**（已冻结记录按窗回读，≤8192 点/8 帧），`STAT` 行尾追加
+`rec=<armed>/<warm>/<done>/<early>/<trig>`；命令表 **21→23 条**（产品构建 **18→20 条**），
+host 自测 **485→536 ok**。**PC 1.15.0**：ENV 包络预览默认开、触发记录 → 包络概览 →
+`DEEPWIN` 视口细节（双层渲染）、取消武装/连续触发记录/导出当前视口、老固件自动回退。
+**判据**：离线门禁 **47 项**、host **536 ok**、上板默认 **24 条**（产品门槛 **16 条** = A5+D5+G3+**H3**）、
+段 F **3 条**；上板原文见 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §38（**`-SkipFrozen` 16/16 PASS**，
+含 H.1–H.3；段 F **3/3 PASS**（`# DEEP n=131072 frames=128 trig=46652 mode=t`），见 38.5）。
+
+### 变更
+
+- **`board/xadc_sampler.sv`**：新增 `deep_wr` / `deep_wdata` 两根输出（只引出、不反馈既有逻辑）
+  + 独立抽取相位 `deep_ph`。为什么必须独立：FIFO 那一路的 `rate_ph` 推进条件带 `blk_ok`
+  （块停写时冻结，这是既有语义不能改），深写若复用它，`RATE_DIV>1` 时块门控期间深写会被
+  "冻结的相位"一起卡住，正好违背本项要求。触发闸门语义不变：`trig_en=1 / trig_open=0`
+  时触发前零深写，`fired` 后两路一起恢复。
+- **`board/board_top_ps_rec.sv`**：`deep_mem.wr_en/wr_data` ← `adc_deep_wr/adc_deep_wdata`
+  （原来是 `adc_fifo_wr/fifo_wdata`）；`fifo_wr/fifo_wdata` 端口保留给既有 TB/门禁。
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核号 20→21、bit2 = `DEEP_FEED` ⇒ `0x0000_151F`；
+  注释写清"bit2 在 core_v13 的编号表里曾计划给 R14，但从未实现，本次正式改给 `DEEP_FEED`"。
+- **`sim/tb_deep_trigopen.sv`**：新增 T8（FIFO 满且无人弹时深写照写）、T9（`PROD 2` 块门控期间
+  深写照写，`RATE_DIV=2`）、T10（`trig_en=1/trig_open=0` 触发前零深写、`fired` 后恢复）；
+  `idx81` 断言升 `0x0000_151F` ⇒ **9 pass**。
+- **`sim/tb_rv_task.sv`**：核心号 21 + `RTL_CAPS.bit2` 断言 ⇒ **7 pass**。
+- **`sw/ps/scope_v1.c` / `scope_v1.h`**：新增 `REC`/`DEEPWIN` 两条命令与 `fn_rec`/`fn_deepwin`；
+  记录状态 10 个 `u32`（`armed/warm/done/early/feed/pre/n/mode/cnt/trig_ctl`）+ `STAT rec=`；
+  行缓冲 448→**512 B**（` rec=1/1/1/1/65535` 最坏 18 B 仍留够）；`RTL_CAP_DEEP_FEED = 0x4`。
+  老位流（无 bit2）：非阻塞 `REC` 回 `501 not_impl (nonblocking arm needs core_v21)`，
+  带 `w` 退回"边排空边等" —— **绝不静默降级**。
+- **`diag/accept.py`**：`CMD_NAMES`/`CMD_COUNT` 21→**23**（`REC` 紧跟 `PRE`、`DEEPWIN` 紧跟 `REC`），
+  新增"HELP 行序 = `CMDS[]`"判据；selftest PASS。
+- **`diag/verify_rec_deepwin.py`（新增）**：H.1 非阻塞 `REC` 只录不发 / H.2 `DEEPWIN` 窗口与
+  `CAP` 回读同一区间逐点相等（含 0/16 边界）/ H.3 `REC` 字段 + `STAT rec=` 自洽；带 `--selftest`。
+- **`scripts/board_regress.ps1`**：新增 **H 段（默认参与，3 条）**；默认总数 **21→24**，
+  `-SkipFrozen` 产品门槛 **13→16**，`-Only` 增加 `H`。既有 A–G 判据语义/期望值**一条没动**。
+- **`scripts/build_fw.ps1` / `release.ps1`**：缺省 `-BitTag` 切 `core_v21`；release 的
+  purpose/evidence 映射补 `core_v21`（evidence = 上板记录 §38）。
+- **`tools/`**：`scope_instrument.py` 加 ENV 包络预览（默认开）、触发记录/包络概览/`DEEPWIN`
+  视口（双层渲染、防抖 100 ms、取消武装、连续触发记录、导出视口/原始记录）、老固件回退；
+  `scope_serial.py` 登记 `REC`/`DEEPWIN` 与 `STAT rec`；`scope_desktop.py` `APP_VERSION="1.15.0"`；
+  `test_scope_instrument.py` 10 项、`gui_smoke` 108 项、无头驱动 demo 45 / board 19 / legacy 5 /
+  replay 4 / replay_saved 2 全过（脚本在 `artifacts/gui_check/`，**不进离线门禁**）。
+- **文档**：`docs/协议_v1.md`（§2.5-22/23、`STAT rec=`）、`docs/寄存器表_v1.md`（§12.4 / §16.2b
+  `DEEP_FEED`）、`docs/位流与构建清单.md`（十五颗 + `core_v21` 行 + 三个固件新身份）、
+  `docs/上板记录_v1.md` **§38**、`docs/交接_v1.15.0_与_后续计划.md`（新增）、
+  `README` / `docs/README` / `QUICKSTART` / `门禁清单` / `发版检查单` / `结项_最终交付` 同步 v1.15.0。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 位流 `core_v21` | 4,045,691 B，sha256 `A9347C87…E3C528BB`；WNS **1.825** / WHS **0.008**（真实 2.125/0.108）、TNS/THS 0；时序门通过后才写位流；DRC **62 条全 Warning / 0 Error**；LUT 38,262 / FF 30,464 / BRAM 76.5 / DSP 15 |
+| 离线门禁 | **47 项 PASS**（TB 17 套；`tb_deep_trigopen` **9 pass**、`tb_rv_task` 7 pass、`tb_rv_dispatch_prog` 81 pass） |
+| 宿主自测 | **536 ok / 0 fail**（v1.14.0 是 485） |
+| 上板 | 产品门槛 **16/16 PASS**（`-SkipFrozen`：A5+D5+G3+**H3**；H.1/H.2/H.3 全过）；默认整跑 24 条待整跑；**段 F 3/3 PASS**（`trig=46652`；见上板记录 §38.5） |
+| GUI（不进 gate） | 单测 10/10、`gui_smoke` 108/108、demo 45/45、board 19/19、legacy 5/5、replay 4/4、replay_saved 2/2 |
+
+### 身份（v1.15.0）
+
+| 项 | 值 |
+|---|---|
+| 位流 `core_v21` | 4,045,691 B，sha256 `A9347C87886253C5120F3CBCB4E0BCDC571426C9198B903C7DEDD016E3C528BB`（2026-12-14 01:06:41 出位流） |
+| 产品固件 | `fw=1.15.0 bit=core_v21 xdc=v1`，ELF sha256 `6D55BE95AC8C34EB68E6DCB4FB7974941D5A95D8CD9F0943F06D9EDC92C13E2E`（204,528 B，`text 43,740 / data 72 / bss 29,912`；20 条命令） |
+| 全量设备固件 | ELF sha256 `CC3E7DC45BF858EC656FBCB49E3F9DA8837E76E4EAE23FE03E7E1EE11CAB869C`（235,500 B，`text 57,304 / data 72 / bss 40,928`；23 条命令） |
+| 测试固件 | `scope_host_test.exe` 376,320 B，sha256 `0EDCA62A8D35BBE2402A3A67320CFFC12C95E6C74AC47DD6E081C21F05B249F7` |
+| PC 上位机 | `APP_VERSION="1.15.0"`；安装包 `EES331-Scope-Setup-1.15.0-x64.exe`（Release 第二附件；40,779,302 B，sha256 `00B2DB5E…A84DE06E`） |
+
+### 未做
+
+- **默认 24 条整跑**（完整 A–H 一次跑完）的原文留档；段 F 3/3 已回填上板记录 §38.5。
+- PL 流水 min/max、100 MHz 提频（W3）、连续 Rolling —— 见
+  [`docs/交接_v1.15.0_与_后续计划.md`](docs/交接_v1.15.0_与_后续计划.md) §5。
+- PC 安装包 1.15.0 的签名/自动更新评估、`teach/` 取舍、M.7 抖动复测、CI 观察 —— 同上 §5。
+- 深存储记录区不扩（131,072 点维持；"更长窗口"已决策不做）。
+
 ## [v1.14.1] - 2026-12-12
 
 **PC 上位机补丁：修掉「FPGA 未配置时自动下载」在 Windows 上的假失败，补 `run_tcl` 自测。**

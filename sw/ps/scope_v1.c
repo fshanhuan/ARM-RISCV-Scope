@@ -5138,7 +5138,14 @@ static int frame_send(int trig_only)
          * 注意：`ENV 1` + `FMT 6` 走 deep_env_capture()，不经过这里；`ENV 1` +
          * `FMT 4/5` 的 CAP 也各自走自己的路径。这里只处理"预览包络帧"。 */
         envrv_finish();
-        if (g_fmt != 0U) { g_fmt_eff = 1U; frame_bin_env(SCOPE_ENV_PAIRS, flags); }
+        /* ★ v1.16.0（坑 #35）：预览包络帧**必须**置 `SCOPE_FLAG_ENV`（flags.bit0）。
+         * 这个位从 v0.1.0-rebuild 起就漏了：`frame_bin_env()` 只把 flags 原样写进
+         * 帧头（不像深包络那样调用方显式带 ENV），而这里传的是 TRIG/OVF 的 flags
+         * ⇒ 预览帧是"256 个交错的 MIN/MAX 值，却标成普通 256 点 LE16 帧"。
+         * 老界面把它当样点画，看起来像一条乱波形；PC/判据按 `is_env` 分流时更会
+         * 直接读错。深包络（FMT 6）那条传了 SCOPE_FLAG_ENV 所以一直是对的。
+         * 判据：上板 I 段 + `henv_frame_eq()` 现在都要求这一位。 */
+        if (g_fmt != 0U) { g_fmt_eff = 1U; frame_bin_env(SCOPE_ENV_PAIRS, (u8)(flags | SCOPE_FLAG_ENV)); }
         else             { g_fmt_eff = 0U; frame_csv_env(SCOPE_ENV_PAIRS); }
     } else if ((g_fmt >= 2U) && (g_fmt != SCOPE_FMT_DEEP) && (g_fmt != SCOPE_FMT_ETS)) {
         /* v3.3（W1）：新两档。FMT 3 的**唯一**条件 = 这一帧 rvz=ok（软核压出来的流
@@ -11497,7 +11504,7 @@ static int henv_frame_eq(const u16 *want)
 
     if (g_tx_bytes != HENV_FRAME_BYTES) { return 0; }
     if ((nsfield != (u32)SCOPE_ENV_VALS) || ((fl & SCOPE_FLAG_PACK12) != 0U)
-        || ((fl & SCOPE_FLAG_RVZ) != 0U)) { return 0; }
+        || ((fl & SCOPE_FLAG_RVZ) != 0U) || ((fl & SCOPE_FLAG_ENV) == 0U)) { return 0; }
     for (i = 0U; i < SCOPE_ENV_VALS; i++) {
         u16 v = (u16)((u32)(u8)g_out[11U + (2U * i)]
                     | ((u32)(u8)g_out[12U + (2U * i)] << 8));
@@ -15291,8 +15298,9 @@ int main(void)
         hsend("FMT 5");
         host_fifo_fill(1024U);
         hsend("CAP");
-        bad += hcheck("W5A FMT5+ENV1 falls back to the FMT1 envelope (525 B, no ETS bits)",
+        bad += hcheck("W5A FMT5+ENV1 falls back to the FMT1 envelope (525 B, ENV set, no PACK12/ETS)",
                       (g_tx_bytes == (SCOPE_PKT_OVERHEAD + 512U))
+                      && (((u8)g_out[10] & (u8)SCOPE_FLAG_ENV) != 0U)
                       && (((u8)g_out[10]
                            & (u8)(SCOPE_FLAG_PACK12 | SCOPE_FLAG_ETS)) == 0U));
         hsend("STAT");

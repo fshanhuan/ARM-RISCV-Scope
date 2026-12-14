@@ -97,8 +97,8 @@
  *     81 RTL_CAPS   RO  能力位图（**只读常量**，写无效）：bit0 预触发放行 /
  *                       bit1 RV_TASK 邮箱 / bit2 深存储写使能解耦（DEEP_FEED，core_v21）/
  *                       bit3 软核读口扩展 / bit4 邮箱 CPU 侧可达 /
- *                       bit5 预览包络任务（ENV_TASK，v1.16.0）/ bit[15:8] = core 序号 22
- *                       （core_v22）。位定义与**为什么必须有它**见下面
+ *                       bit5 预览包络任务（ENV_TASK，v1.16.0）/ bit[15:8] = core 序号 23
+ *                       （core_v23）。位定义与**为什么必须有它**见下面
  *                       RTL_CAPS localparam 的注释（一句话：老位流对未译码 idx 是
  *                       "写静默丢弃"，固件不先探能力就会拿到一帧看起来正常、
  *                       其实预触发区是垃圾的数据）。
@@ -407,7 +407,10 @@ module rec_mmio (
      *            core_v21 直接把它改给 DEEP_FEED（R14 仍未做，别再往上叠）。
      *   bit3 = 软核读口扩展（idx≥64 只读白名单）支持                 —— core_v13 T4
      *   bit4 = 邮箱 CPU 侧可达（分派器/任务字软核真的够得着）          —— core_v15
-     *   bit5 = **预览包络任务（ENV_TASK，idx79 task 0x0004）支持**       —— **core_v22（本项）**
+     *   bit5 = **预览包络任务（ENV_TASK，idx79 task 0x0004）支持**       —— core_v22 首次置 1；
+     *          **core_v23（本项）**保持 bit5、只升核号：task 4 的 `k = step = n/128`
+     *          （1..8，任意 NS∈[128,1024]）是**镜像行为**（dispatcher 把 step 送进 s4、
+     *          body_env 只读前 128*step 个 tap 样本）⇒ RTL 只改本行常量。
      *          常驻分派器镜像里有 `body_env`（读冻结 tap 帧 1024 点 → 128 桶
      *          `{max<<16, min}` 12 位码 → idx29 push → idx30=128 发布，与 ARM
      *          `env_build()` 的 pairs 逐桶相等）。**固件按 `RTL_CAP_ENV_TASK = 0x20`
@@ -416,7 +419,8 @@ module rec_mmio (
      *          恒 0，没有固件依赖它）；旧位流没有 bit5 ⇒ 固件必须回退、绝不静默
      *          把 task 4 投过去（分派器会回 err ACK 或镜像里根本没有 body_env）。
      *   bit[7:6] = 0（保留）
-     *   bit[15:8] = core 序号 = 22（core_v22 = 预览包络任务 / ENV_TASK；
+     *   bit[15:8] = core 序号 = 23（core_v23 = 预览包络支持任意 NS（k=step 1..8）；
+     *                core_v22 = 首版预览包络 / ENV_TASK（固定 1024 点、step=8），已被 core_v23 取代；
      *                core_v21 = 深存储写使能解耦 / DEEP_FEED；
      *                core_v20 = B 档：删掉 ARM→DRAM 的 AXI 死路径；
      *                core_v19 是 19、core_v18 是 18、core_v17 是 17、core_v16 是 16）
@@ -431,8 +435,12 @@ module rec_mmio (
      *     **core_v20 = 0x0000_141B**（B 档删 ARM→DRAM：AXIL_EN=0 + BD 无 SEG_DRAM；
      *     低 5 位能力位一个没变）、
      *     **core_v21 = 0x0000_151F**（深存储写使能解耦：bit2 DEEP_FEED 置 1，核心号 20→21）、
-     *     **core_v22 = 0x0000_163F**（预览包络：bit5 ENV_TASK 首次置 1，核心号 21→22；
-     *     低 5 位与 bit4 一个没变，整字 = `{16'h0000, 8'd22, 3'b001, 5'b1_1111}`）。
+     *     **core_v22 = 0x0000_163F**（首版预览包络：bit5 ENV_TASK 首次置 1，核心号 21→22；
+     *     固定 1024 点 / step=8，已被 core_v23 取代）、
+     *     **core_v23 = 0x0000_173F**（预览包络支持任意 NS∈[128,1024]：k=step 1..8，
+     *     核心号 22→23；低 5 位、bit4、bit5 一个没变，整字 =
+     *     `{16'h0000, 8'd23, 3'b001, 5'b1_1111}`；行为变化来自重新生成的 1280 字镜像：
+     *     dispatcher 71→74、body_env 28→27 字 = 329 字）。
      * ★ 为什么 bit0 必须是常量 1 而不是 `deep_trigopen_r` 的回读：能力是"这颗位流
      *   有没有这段电路"，不是"现在这个位开没开"。回读电平会让固件在"PS 刚写
      *   ABORT 把电平清 0"之后误判成"位流没有这个能力"，直接退回 force。
@@ -441,10 +449,11 @@ module rec_mmio (
  *   字段必须是 **5 位**；写成 `4'b1_1011` 会被截断成 `1011`，bit4 **静默消失**
  *   （iverilog 只给一句 `extra digits ... truncated to 4 bits` 的警告，
  *   读回 0x0F0B 而不是 0x0F1B —— `tb_rv_task` 就是这么抓到的）。
- *   ★ core_v22：bit5 是低 5 位之上的下一字段 `[7:5]` 的最低位 —— 写 `3'b001`，
+ *   ★ core_v22 起：bit5 是低 5 位之上的下一字段 `[7:5]` 的最低位 —— 写 `3'b001`，
  *   不是 `4'b0001`（`[7:4]` 只有 4 位会把 bit7 挤掉；bit5 是 `0x20`）。
- *   整字 = `{16'h0000, 8'd22, 3'b001, 5'b1_1111}` = **0x0000_163F**。 */
-localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd22, 3'b001, 5'b1_1111};  // = 0x0000_163F（core_v22）
+ *   core_v23 只把核号 22→23：整字 = `{16'h0000, 8'd23, 3'b001, 5'b1_1111}`
+ *   = **0x0000_173F**。 */
+localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd23, 3'b001, 5'b1_1111};  // = 0x0000_173F（core_v23）
 
     /* ------------------------------ S2：DAC / XADC ------------------------------
      * ★ 读 ADC_DATA 只是"窥视队头"，不会弹出 —— 和其它只读寄存器一致。

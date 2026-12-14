@@ -25,26 +25,30 @@
       H. REC / DEEPWIN / STAT rec=（**默认就跑**，3 条，v1.15.0 新增）：非阻塞 REC 只录不发
          -> REC 阻塞版 done=1 -> PRE 2 + FMT 4 CAP 完整回读做参照 -> DEEPWIN 1024 1024 /
          0 16 按窗回读 -> STAT，用 diag/verify_rec_deepwin.py 判 H.1/H.2/H.3
-      I. 预览包络走软核（**默认就跑**，4 条，v1.16.0 新增）：NS 1024 + FMT 2 + ENV 1 的
-         预览帧（525 B / 128 对）必须合法且 STAT envrv=rv -> NS 512 + ENV 1 回 envrv=arm
-         -> ENV 0 后 envrv=none -> CAP×3 + PRE 2 多帧稳态全部 rv、无坏帧，用
-         diag/verify_env_rv.py 判 I.1–I.4
+      I. 预览包络走软核（**默认就跑**，6 条，v1.16.0 新增）：NS∈[128,1024] 走软核、NS<128
+         回落 ARM。NS 1024/512/233 + FMT 2 + ENV 1 的预览帧（525 B / 128 对）必须合法且
+         STAT envrv=rv -> NS 64 + ENV 1 回 envrv=arm -> ENV 0 后 envrv=none ->
+         NS 1024 的 CAP×3 + PRE 2 多帧稳态全部 rv、无坏帧，用 diag/verify_env_rv.py
+         判 I.1–I.6
 
 .PARAMETER Bit / Elf / Ps7
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
-    缺省是**当前发行态**（v1.16.0 = `core_v22`）。
+    缺省是**当前发行态**（v1.16.0 = `core_v23`）。
     ★ H 段（REC/DEEPWIN）要求 **core_v21 及以后**的位流（`RTL_CAPS.bit2 = DEEP_FEED`）：
       老位流的非阻塞 `REC` 按契约回 `501 not_impl (nonblocking arm needs core_v21)`，
       那一条会如实判 H.1 FAIL —— 不是脚本判错，是这颗位流没有 DEEP_FEED。
-    ★ I 段（预览包络走软核）要求 **core_v22 及以后**的位流（`RTL_CAPS.bit5 = ENV_TASK`
-      = 0x20，整字 `0x0000_163F`）+ **固件 1.16.0**（STAT 末尾有 `envrv=`）：
-      老位流/老固件的 `ENV 1` 会回落 ARM（`envrv=arm`，或 STAT 干脆没有 `envrv=`），
-      I.1/I.4 会如实判 FAIL —— 不是脚本判错。NS≠1024（I.2）在两种位流下都该是 arm。
+    ★ I 段（预览包络走软核）要求 **core_v23 及以后**的位流（`RTL_CAPS.bit5 = ENV_TASK`
+      = 0x20，整字 `0x0000_173F`；常驻分派器的 task 4 支持 `k = step = NS/128` ∈ 1..8）
+      + **固件 1.16.0（NS∈[128,1024] 走软核那版）**（STAT 末尾有 `envrv=`）：
+      NS 1024/512/233 应 `rv`、NS 64（<128）应 `arm`。老位流（core_v22 及以前，k≠0 被
+      dispatcher 回 err）或首版固件（只 NS=1024 走软核）：NS 512/233 会回落 `arm`，
+      I.2/I.3 如实判 FAIL；无 bit5/老固件则整段回落（或 STAT 没有 `envrv=`），
+      I.1/I.2/I.3/I.6 判 FAIL —— 不是脚本判错。NS 64（I.4）在任何版本下都该是 `arm`。
 
 .PARAMETER Only
     A / B / C / D / E / F / G / H / I 里只跑一个（调试时用）；**只有 F 是 opt-in**，
-    A-G 里除 B/C/E（冻结区）之外的部分与 H、I 都参与默认跑法（默认 28 条：
-    21 + H 段 3 条 + I 段 4 条）。
+    A-G 里除 B/C/E（冻结区）之外的部分与 H、I 都参与默认跑法（默认 30 条：
+    21 + H 段 3 条 + I 段 6 条）。
 
     ★ **发版前必须跑一次 `-Only F`**（v1.4.2 起写进流程）：F 段是唯一验"整环 131072 点
     真触发"的判据，约 2.5 min 纯 UART，代价小到没理由漏。v1.4.1 就漏跑过一次
@@ -58,14 +62,15 @@
     （B 与 E 要 PL 扫频器驱动 DAC，C 要 AWG 自产信号给 ETS 做自证）。
     跳过**不是删除**：`-Only B` / `-Only C` / `-Only E` 仍可整跑，代码、RTL、判据全留在"冻结区"
     （见 `docs/冻结_DAC_v1.6.0.md`）。
-    产品门槛因此 = A5 + D5 + G3 + H3 + I4 = **20 条**（段 F 仍单独 `-Only F` 跑 3 条；
-    不带 -SkipFrozen 的完整跑法 28 条）。
+    产品门槛因此 = A5 + D5 + G3 + H3 + I6 = **22 条**（段 F 仍单独 `-Only F` 跑 3 条；
+    不带 -SkipFrozen 的完整跑法 30 条）。
     ★ v1.9.0（T2）：RVZ 的 G.5–G.7 已从全部跑法里**删除**（产品固件里 `FMT 3` 回 501），不再是冻结而是不存在。
     ★ v1.15.0：H 段（REC/DEEPWIN）**不依赖 DAC 扫频链**，所以跟着产品门槛一起跑；
       `-Only H` 单独跑一次刷板 + 约 35 s 抓包。
     ★ v1.16.0：I 段（预览包络走软核）只读 `STAT envrv=` + 解析 ENV 帧，**不依赖 DAC**，
-      也跟着产品门槛一起跑；`-Only I` 单独跑一次刷板 + 约 20 s 抓包（≈30 s 含刷板）。
-      它要求 core_v22 + fw 1.16.0（见 `.PARAMETER Bit`）；缺省 ELF 是产品构建即可。
+      也跟着产品门槛一起跑；`-Only I` 单独跑一次刷板 + 约 25 s 抓包（≈35 s 含刷板）。
+      它要求 core_v23 + 固件 1.16.0（NS∈[128,1024] 走软核那版，见 `.PARAMETER Bit`）；
+      缺省 ELF 是产品构建即可。
 
 .EXAMPLE
     powershell -NoProfile -File scripts\board_regress.ps1
@@ -77,11 +82,11 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Bit = 'artifacts\core_v22\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
+    [string] $Bit = 'artifacts\core_v23\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
-    [string] $Ps7 = 'artifacts\core_v22\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
+    [string] $Ps7 = 'artifacts\core_v23\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
     [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I')][string] $Only = '',
-    [string] $BitTag = 'core_v22',
+    [string] $BitTag = 'core_v23',
     [switch] $KeepGoing,
     [switch] $SkipFrozen
 )
@@ -757,36 +762,48 @@ if (($Only -eq '' -or $Only -eq 'H') -and -not $stop) {
 
 
 # ==================================================================================
-# I. 预览包络走软核（v1.16.0 新增，**默认参与**，4 条）
+# I. 预览包络走软核（v1.16.0 新增，**默认参与**，6 条）
 # ==================================================================================
 # 为什么这一版必须加一节：v1.16.0 起 `ENV 1` 的预览包络由软核 **task 4** 算，ARM 每帧
 # 用 `env_build()` 的参考值逐桶核对：相等 => 发软核结果、`STAT envrv=rv`；不一致 =>
 # 发 ARM 参考、`envrv=bad`；不可用/超时/老位流 => 发 ARM 参考、`envrv=arm`；`ENV 0`
 # 写后 => `none`。帧格式**一个字没变**（525 B / 128 对 MIN/MAX / flags.bit0 / ns 字段
 # = 256 个 u16）—— 所以"帧长/CRC/对序全对，但包络其实是 ARM 算的（回落了）"这种静默
-# 失败面只能靠 `STAT envrv=` 判。判据本体在 `diag/verify_env_rv.py`：
+# 失败面只能靠 `STAT envrv=` 判。
+# ★ v1.16.0 修订（P4b）：软核 task 4 从"只接 NS=1024"扩到 **NS∈[128,1024]**（任务字
+#   `k = step = g_ns/128`，1..8；只算前 128*step 个 tap 样本，与 ARM `env_build` 逐桶
+#   相等）；**NS<128 仍回落 ARM**（`env_build` 对 n<128 是"复制成 128 对"语义，软核不接）。
+#   GUI 默认时基 NS=233（step=1）—— 首版只让 NS=1024 走软核时，真板 GUI 预览一律
+#   envrv=arm，所以判据必须钉住 NS 512（step=4）与 NS 233（step=1）也拿到 rv。
+#   判据本体在 `diag/verify_env_rv.py`：
 #   I.1 NS 1024 + ENV 1：ENV 帧合法（525 B / 128 对 / crc_ok / 0<=mn<=mx<=4095）且
-#       STAT envrv=rv（任务 4 真的生效、核对通过）；
-#   I.2 NS 512 + ENV 1：ENV 帧仍合法且 STAT envrv=arm（NS≠1024 按契约回落 ARM）；
-#   I.3 ENV 0 之后：STAT envrv=none（状态清回）；
-#   I.4 多帧稳态：CAP×3 + PRE 2 连发（4 组 / 5 帧），全部 ENV 合法、无坏帧，每组后
-#       STAT 都 envrv=rv —— 证明 tap/ACK/去重稳态没问题。
+#       STAT envrv=rv（step=8）；
+#   I.2 NS 512 + ENV 1：ENV 帧合法且 STAT envrv=rv（step=4，非 1024 的软核路径）；
+#   I.3 NS 233 + ENV 1：ENV 帧合法且 STAT envrv=rv（step=1，GUI 默认时基）；
+#   I.4 NS 64 + ENV 1：ENV 帧仍合法（n<128 复制成 128 对 / 525 B 不变）且 STAT
+#       envrv=arm（NS<128 按契约回落 ARM）；
+#   I.5 ENV 0 之后：STAT envrv=none（状态清回）；
+#   I.6 多帧稳态：重新 ENV 1 后的 NS 1024 多帧块（CAP×3 + PRE 2 = 4 组 / 5 帧），
+#       全部 ENV 合法、无坏帧，每组后 STAT 都 envrv=rv —— 证明 tap/ACK/去重稳态没问题。
 # 为什么序列里先 `FMT 2`：ENV 1 时 FMT 2 按契约回落 FMT 1 的二进制包络（STAT fmt=1），
 # 这里顺带钉住"回落之后仍是 ENV 帧、不是 PACK12 帧"；`TRG 0` 是为了 `PRE 2` 不白等触发。
 # `STOP` 放开头：`STOP` 清 GCTL.RUN 后 CAP/PRE 靠 frame_grab 的自愈写回 RUN（v3.2），
 # 同时清掉可能残留的 REC 武装，保证这一节起于干净状态。
 # 抓包（.bin）交给 verifier 判，按 `I.x PASS` 前缀逐条记账（与 H 段同一写法：报告写
 # UTF-8 文件、再 `Get-Content -Encoding UTF8` 读，绕开 PS 5.1 native stdout 的中文解码）。
-# ★ 老位流（core_v21 及以前，无 RTL_CAPS.bit5 = ENV_TASK）或固件 < 1.16.0：`ENV 1` 走
-#   ARM 回落（或 STAT 没有 `envrv=`），I.1/I.4 会如实 FAIL —— 不是脚本判错。
+# ★ 老位流（core_v22 及以前：dispatcher 对 k≠0 回 err）或首版固件（只 NS=1024 走软核）：
+#   NS 512/233 会回落 `arm`，I.2/I.3 会如实 FAIL；无 bit5/老固件则整段回落（或 STAT 没有
+#   `envrv=`），I.1/I.2/I.3/I.6 判 FAIL —— 不是脚本判错。I 段要求 core_v23 + 新固件。
 if (($Only -eq '' -or $Only -eq 'I') -and -not $stop) {
     Say ''
-    Say '[I] 预览包络走软核（NS 1024 => envrv=rv；NS 512 => arm；ENV 0 => none；多帧 rv 稳态）' 'Cyan'
+    Say '[I] 预览包络走软核（NS 1024/512/233 => envrv=rv；NS 64 => arm；ENV 0 => none；多帧 rv 稳态）' 'Cyan'
     try {
-        $c = Invoke-Capture -Tag 'env-rv' -CapSec 20 `
+        $c = Invoke-Capture -Tag 'env-rv' -CapSec 25 `
             -Cmds ('STOP,NS 1024,FMT 2,ENV 1,TRG 0,' +
+                   'CAP,STAT,NS 512,CAP,STAT,NS 233,CAP,STAT,NS 64,CAP,STAT,' +
+                   'ENV 0,STAT,NS 1024,ENV 1,' +
                    'CAP,STAT,CAP,STAT,CAP,STAT,PRE 2,STAT,' +
-                   'NS 512,CAP,STAT,ENV 0,STAT,NS 1024,ENV 0')
+                   'ENV 0,NS 1024,ENV 0')
         $text = Get-CapText $c.Txt
 
         # ★ 与 H 段同一纪律：没有 `2>&1`（PS 5.1 会把 native stderr 当异常抛），
@@ -797,12 +814,14 @@ if (($Only -eq '' -or $Only -eq 'I') -and -not $stop) {
         $vlines = @(Get-Content $vRep -Encoding UTF8)
         $vtext = ($vlines -join "`n")
 
-        # 逐条按 `I.x PASS` 前缀记账（4 条）：一条红的时候另外三条的 PASS 不会被吞掉。
+        # 逐条按 `I.x PASS` 前缀记账（6 条）：一条红的时候另外五条的 PASS 不会被吞掉。
         $checks = [ordered]@{
-            'I.1' = 'NS 1024 + ENV 1：ENV 帧 525 B/128 对合法且 STAT envrv=rv（软核 task 4 生效）'
-            'I.2' = 'NS 512 + ENV 1：ENV 帧仍合法且 STAT envrv=arm（NS≠1024 回落 ARM）'
-            'I.3' = 'ENV 0 之后 STAT envrv=none（状态清回）'
-            'I.4' = '多帧稳态：CAP×3 + PRE 2 全部合法无坏帧、每组 STAT 都 envrv=rv'
+            'I.1' = 'NS 1024 + ENV 1：ENV 帧 525 B/128 对合法且 STAT envrv=rv（step=8）'
+            'I.2' = 'NS 512 + ENV 1：ENV 帧合法且 STAT envrv=rv（step=4，非 1024 软核路径）'
+            'I.3' = 'NS 233 + ENV 1：ENV 帧合法且 STAT envrv=rv（step=1，GUI 默认时基）'
+            'I.4' = 'NS 64 + ENV 1：ENV 帧合法（复制 128 对）且 STAT envrv=arm（NS<128 回落 ARM）'
+            'I.5' = 'ENV 0 之后 STAT envrv=none（状态清回）'
+            'I.6' = '多帧稳态：NS 1024 的 CAP×3 + PRE 2（5 帧）全合法无坏帧、每组 STAT 都 envrv=rv'
         }
         foreach ($cid in $checks.Keys) {
             if ($vtext -match ('(?m)^' + [regex]::Escape($cid) + '\s+PASS')) {
@@ -816,11 +835,12 @@ if (($Only -eq '' -or $Only -eq 'I') -and -not $stop) {
 
         # 诊断回显：把"契约边界"和"脚本判错"分开（与 H 段回显 501 同一个用意）。
         if ($text -notmatch 'envrv=') {
-            Say '  [info] 抓包里没有任何 envrv=：固件 < 1.16.0（STAT 还没有这个字段）；I 段需要 fw 1.16.0 + core_v22。' 'Yellow'
-        } elseif ($vtext -match 'I\.1 FAIL[^\r\n]*envrv=arm') {
-            Say ('  [info] NS 1024 的 STAT 报了 envrv=arm：软核 task 4 没生效。确认位流是 core_v22' +
-                 '（RTL_CAPS=0x0000_163F，bit5 ENV_TASK）+ 固件 1.16.0（featver=0x46540003）；' +
-                 '开发/主机假板里 FEATX/RVZ 占用 tap 时会按契约回落 ARM。') 'Yellow'
+            Say '  [info] 抓包里没有任何 envrv=：固件 < 1.16.0（STAT 还没有这个字段）；I 段需要 fw 1.16.0 + core_v23。' 'Yellow'
+        } elseif ($vtext -match 'I\.[1236] FAIL[^\r\n]*envrv=arm') {
+            Say ('  [info] NS 1024/512/233 的 STAT 报了 envrv=arm：软核 task 4 没生效/只生效了一部分。' +
+                 '确认位流是 core_v23（RTL_CAPS=0x0000_173F，bit5 ENV_TASK，dispatcher 支持 k=step 1..8）' +
+                 '+ 固件 1.16.0（NS∈[128,1024] 走软核）；旧 core_v22 对 k≠0 回 err → NS 512/233 回落 ARM；' +
+                 '开发/主机假板里 FEATX/RVZ 占用 tap 时也会回落 ARM。') 'Yellow'
         }
         Say ("  [info] 抓包: {0}" -f $c.Txt) 'DarkGray'
     } catch {

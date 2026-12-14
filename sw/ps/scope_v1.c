@@ -217,6 +217,9 @@
  * ============================================================================= */
 typedef char scope_static_assert_samp_max[(SCOPE_SAMP_MAX == (2U * SCOPE_NS_MAX)) ? 1 : -1];
 typedef char scope_static_assert_env_vals[(SCOPE_ENV_VALS == (2U * SCOPE_ENV_PAIRS)) ? 1 : -1];
+/* ★ v1.16.0 P2b：软核 ENV 结果暂存在 g_env 上半区 [SCOPE_ENV_VALS .. +2*pairs)；
+ * g_env 必须容得下"参考 128 对 + 软核结果 128 字（256 个 u16）"两块。 */
+typedef char scope_static_assert_envrv_room[(SCOPE_ENV_BUF >= (2U * SCOPE_ENV_VALS)) ? 1 : -1];
 typedef char scope_static_assert_ets_bins[(SCOPE_ETS_BINS == (SCOPE_ETS_PHASES * SCOPE_ETS_SPAN)) ? 1 : -1];
 typedef char scope_static_assert_pkt_max[(SCOPE_PKT_MAX >= (SCOPE_PKT_OVERHEAD + 1536U)) ? 1 : -1];
 typedef char scope_static_assert_denv_pkt[(SCOPE_DENV_VALS == SCOPE_NS_MAX)
@@ -273,7 +276,13 @@ static char *g_argv[SCOPE_ARG_MAX + 2];                    /* 32 B */
 static u16 g_samp[SCOPE_SAMP_MAX];                         /* 4,096 B 两帧样本 */
 static u16 g_env[SCOPE_ENV_BUF];   /* 2,048 B：预览 128 对（256 个 u16），
                                     * 或 FMT 6 的一帧 512 对（1024 个 u16）。
-                                    * 共用一块缓冲：两个用途不会同时存在。 */
+                                    * 共用一块缓冲：两个用途不会同时存在。
+                                    * ★ v1.16.0 P2b：预览帧时**上半区 [256..511]** 暂存
+                                    *   软核 task 4 的结果（128 字 = 256 个 u16：min,max 交错），
+                                    *   [0..255] 仍是 ARM 参考 / 实际发帧的 128 对 —— 省掉一块
+                                    *   独立 512 B 缓冲（全量固件 OCM 4K 对齐余量已只剩百来字节）。
+                                    *   FMT 6 用满 1024 个 u16，但它不走 env_build/envrv_finish
+                                    *   （deep_env_capture 自己填 g_env），不会读到这份暂存。 */
 /* ★ v3.5（W5A）：ETS 重建结果，**1024 个 u16 = 2 KB**。
  * bin 下标 = i×256 + k（i = 采样间隔 0..3，k = 相位步 0..255）：第 k 帧的前 4 个
  * 样本按 i 铺开，于是整个数组按时间**单调**排列 —— bin j 对应时刻 (j + 1/256)
@@ -333,14 +342,15 @@ static u32 g_fmt;       /* 4 B  请求的输出档：0=CSV 1=二进制 2=12bit 3
 static u32 g_fmt_eff;   /* 4 B  最近一次真正发出去的帧的档（0..6） */
 /* ★ v1.16.0：预览包络（ENV 1）走**软核 task 4**，ARM 只做参考核对/回落与发送 ---
  * 为什么：ENV 1 的 128 对 MIN/MAX 以前全由 ARM 的 env_build() 算（~15 µs/帧）。
- *   v1.16.0 起 core_v22 的常驻分派器多了一个 **task 4 = 预览包络**：软核从**同一帧**
- *   的冻结 tap（1024 点）算同样的 128 桶（每 8 点一桶），ARM 仍照旧算一份参考并
- *   逐桶核对（方案 A）：
+ *   v1.16.0 起常驻分派器多了一个 **task 4 = 预览包络**（core_v22 起；P2b 起任意 NS
+ *   需 core_v23）：软核从**同一帧**的冻结 tap（1024 点）按 k=step=NS/128 读前
+ *   128*step 个样本、每 step 点一桶算 128 桶，ARM 仍照旧算一份参考并逐桶核对（方案 A）：
  *     · 128 桶逐桶相等 → 用**软核结果**发帧，`envrv=rv`；
  *     · 任一桶不等     → 用 **ARM 参考**发帧，`envrv=bad`（绝不静默发软核的错值）；
  *     · 软核不可用/失败/超时 → 用 ARM 参考发帧，`envrv=arm`。
- *   「不可用」= 老位流（RTL_CAPS 无 bit5）/ 镜像不是常驻分派器 / `NS != 1024` /
- *   短帧（n<want）/ RVZ 或 FEATX 占了 tap / 非预览调用者（MEAS/FFT/BODE/ETS/deep）。
+ *   「不可用」= 老位流（RTL_CAPS 无 bit5）/ 镜像不是常驻分派器 / `NS<128` /
+ *   短帧（n<want）/ pad 失败 / 旧 core_v22 分派器拒 k≠0 / `PROD 2` 块门控且 `NS<1024` /
+ *   RVZ 或 FEATX 占了 tap / 非预览调用者（MEAS/FFT/BODE/ETS/deep）。
  * 状态口径（`STAT envrv=`）：
  *   none = 还没跑过 ENV 帧，或 `ENV 0` 刚写下去（初始 none）；
  *   arm  = 这一帧用 ARM 参考发的（原因见上）；
@@ -361,8 +371,10 @@ static u32 g_env_req;                        /* 4 B  **只在 frame_send 的 ENV
                                               *      调用者不 arm tap、不发 task 4。 */
 static u32 g_envrv_got;                      /* 4 B  本次 frame_grab 真的拿到了软核
                                               *      发布的 128 字结果（res_done+len=128
-                                              *      且读完）；0 = 没有/失败/超时 */
-static u32 g_envrv_words[SCOPE_ENV_PAIRS];   /* 512 B 软核结果：(max<<16)|min */
+                                              *      且读完）；0 = 没有/失败/超时。
+                                              *      结果本身暂存在 g_env 上半区
+                                              *      [SCOPE_ENV_VALS..SCOPE_ENV_VALS+255]
+                                              *      （见 g_env 声明）—— 不另占 OCM。 */
 static const char *const envrv_names[] = { "none", "arm", "rv", "bad" };
 /* ★ v3.11（J1）：上一次**成功**的全深度包络扫了多少个桶（0 = 还没扫过）。
  * 只给 STAT 的 `denv=` 用；不参与任何判据 —— 它是"这条链路真的跑通过一次"的
@@ -1358,6 +1370,11 @@ static u32 g_host_tap_force;
 static u32 g_host_env_runs;
 static u32 g_host_env_bad_bucket;
 static u32 g_host_env_no_publish;
+/* ★ v1.16.0 P2b：模拟 **core_v22 的旧 dispatcher**（task 4 只认 k=0；本固件按新契约
+ * 发 k=step∈1..8 ⇒ 旧分发器回 ACK err、不跑体/不动结果区）。用来钉"core_v22 位流
+ * 也会被能力探到（bit5 在），但 k≠0 立刻 err ⇒ 固件自动回落 ARM、不挂死也不发错帧"。
+ * 默认 0 = 新 dispatcher（k=step 1..8 有效；k=0/>8 ⇒ err）。 */
+static u32 g_host_env_old_dispatch;
 
 /* --- v3.4（W4）：假 deep_mem（idx65..70）-----------------------------------
  * 只建模**寄存器可见的效果**（与真 RTL 的"可见效果"逐条对齐，见 docs §12.2）：
@@ -1850,9 +1867,13 @@ static void host_featx_serve(void)
 
 /* ★ v1.16.0：假"预览包络软核" —— 任务字 4 的 body。
  * 真 body（rv-env 写进 sim/gen_rv_dispatch.py）的顺序是：
- *   `idx28=0` 取走冻结 tap（只在 RTL 的 tap_ready=1 时被受理）→ 每 8 点一桶算
- *   min/max，结果字 `(max<<16)|min`（12 位码）→ 逐字 push 到 idx29（128 字）→
- *   写 idx30=128 发布（res_len=128、res_done=1、tap_busy=0）。
+ *   `idx28=0` 取走冻结 tap（只在 RTL 的 tap_ready=1 时被受理）→ 按 **k=step**（1..8）
+ *   读 tap 前 128*step 个样本、每 step 点一桶算 min/max，结果字 `(max<<16)|min`
+ *   （12 位码）→ 逐字 push 到 idx29（128 字）→ 写 idx30=128 发布
+ *   （res_len=128、res_done=1、tap_busy=0）。
+ * ★ P2b：NS∈[128,1024] 时 tap 仍录满 1024（drain NS + pad 1024-NS = 1024 pops 才冻结），
+ *   body 按 step 只读前 128*step 个（如 NS=233 ⇒ step=1 只读前 128 个；NS=1022 ⇒
+ *   step=7 只读前 896 个）；其余是 pad，忽略。与 ARM env_build(n) 的 step=n/128 逐桶相等。
  * 本模型照同一形状建模（独立实现桶 min/max，**不调** ARM 的 env_build()，
  * 两边对拍才有意义）：
  *   · tap_ready=0 ⇒ 不受理（body 照跑、ACK done 照发，但 idx30 发布被 tap_busy
@@ -1860,21 +1881,22 @@ static void host_featx_serve(void)
  *   · g_host_env_no_publish=1 直接模拟"没发布"：清掉 tap_ready 后什么都不写；
  *   · g_host_env_bad_bucket 非 0 = 把第 N 桶（1 起）的结果字 ^= 1（只错 1 桶）；
  *   · 发布成功时清 tap_ready（= idx28 取走了这一帧）、pub_cnt++、res_err=0。 */
-static void host_env_serve(void)
+static void host_env_serve(u32 step)
 {
     u32 p, i, mn, mx, word;
 
+    if ((step < 1U) || (step > 8U)) { return; }   /* k 非法：不跑体（调用方已回 ACK err） */
     if (g_host_tap_ready == 0U) { return; }      /* idx28 不受理：不置 tap_busy */
     g_host_tap_ready = 0U;
     if (g_host_env_no_publish != 0U) { return; } /* 取走/清握手，但不发布 */
     g_host_res_err  = 0U;
     g_host_res_wptr = 0U;
     for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
-        u32 base = p * 8U;
+        u32 base = p * step;
 
         mn = 0xFFFU;
         mx = 0U;
-        for (i = 0U; i < 8U; i++) {
+        for (i = 0U; i < step; i++) {
             u32 v = (g_host_tap[base + i] >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK;
 
             if (v < mn) { mn = v; }
@@ -1904,8 +1926,8 @@ static u32 host_zip_defer(void)
 
 /* 假分派器：PS 写 idx79 时被 mmio_wr 调用。语义按 sim/gen_rv_dispatch.py：
  *   认下 → 置 busy → 跑体 → 置 done（epoch/task 原样回显）。
- * ★ 故意**不做** epoch 去重：固件每帧都换 epoch（那是它该做的），这里若是同一
- *   word 重复写（bug），让任务再跑一遍反而更早暴露问题。
+ * ★ 去重（v1.16.0）：在 mmio_wr 的 idx79 分支按**整 32 位字**判重（同一字重写不重跑、
+ *   不重发 ACK），与真分派器的 `beq t0, gp, loop` 一致；RVLOAD 放行时 last 清 0。
  * ★ 本模型里 body 是同步跑完的（busy 那一拍看不见），所以 PS 只会看到 done ——
  *   与真板"几十拍就结束"的观察一致，判据不依赖中间那一拍。 */
 static void host_rv_task_serve(u32 word)
@@ -1942,17 +1964,23 @@ static void host_rv_task_serve(u32 word)
         if (k == 0U) { host_featx_serve(); }
         g_host_rv_ack = base | RV_ACK_DONE;
     } else if (task == RV_TASK_ENV) {
-        /* ★ v1.16.0：预览包络走 task 4。k 必须 0（k!=0 ⇒ ACK err，什么体都不跑，
-         * 结果区不动 —— 与 rv-env 的分派器一致）；帧 = 冻结的 tap 帧，结果写
-         * rv_zip 结果区（见 host_env_serve）。 */
-        if (k != 0U) {
-            g_host_rv_ack = base | RV_ACK_ERR;
-        } else {
-            g_host_rv_ack = base | RV_ACK_BUSY;
-            g_host_task_runs++;
-            g_host_env_runs++;
-            host_env_serve();
-            g_host_rv_ack = base | RV_ACK_DONE;
+        /* ★ v1.16.0 P2b：预览包络走 task 4。**k = step ∈ 1..8**（k=0 或 k>8 ⇒ ACK err，
+         * 什么体都不跑、结果区不动）；帧 = 冻结的 tap 帧，结果写 rv_zip 结果区
+         * （见 host_env_serve(step)）。g_host_env_old_dispatch=1 时模拟 core_v22 旧
+         * dispatcher（只认 k=0）⇒ 本固件的 k=step 一律 err（固件回落 ARM 的判据）。 */
+        {
+            u32 step_ok = ((k >= 1U) && (k <= (u32)RV_ENV_STEP_MAX)) ? 1U : 0U;
+
+            if (g_host_env_old_dispatch != 0U) { step_ok = 0U; }
+            if (step_ok == 0U) {
+                g_host_rv_ack = base | RV_ACK_ERR;
+            } else {
+                g_host_rv_ack = base | RV_ACK_BUSY;
+                g_host_task_runs++;
+                g_host_env_runs++;
+                host_env_serve(k);
+                g_host_rv_ack = base | RV_ACK_DONE;
+            }
         }
     } else {
         /* task 0（idle）与未知任务：真分派器对未知任务回 err；这里只处理 idle。 */
@@ -4618,26 +4646,32 @@ static int rv_task_wait(u32 task, u32 epoch, u32 timeout_ms, u32 quiet);
 
 /* ---- v1.16.0：预览包络（ENV 1）走软核 task 4 的**取帧侧** --------------------
  * 与 RVZ 的 arm→drain→post→fetch 是同一条顺序纪律（见 rvz_arm / rvz_fetch 的注释），
- * 只是这一条多了两件 ENV 特有的事：
+ * 只是这一条多了三件 ENV 特有的事：
  *   ① **res_done 残留**：rv_zip 的 res_done 只被 PS 写 idx30=0 清。上一帧（W7 的
  *      RVZ / FEATX、或上一次 ENV 失败路径）可能把它留在 1；若不先清，下面"等
  *      ACK done 后读 idx32 判 res_done"会被旧值骗、读到旧结果。所以流程钉死为：
  *         flush → 写 idx30=0（清 res_done/tap_ready/tap_drop）→ 写 idx32=1 武装
- *         → drain 1024 点（冻结）→ post task 4 → wait ACK done → 读 128 字
+ *         → drain NS 点 → **pad 弹掉 1024-NS 点（让 tap 录满 1024 冻结）**
+ *         → post task 4（k=step）→ wait ACK done → 读 128 字
  *         → 写 idx30=0 应答（清握手，下一帧才能重新冻结）。
- *      失败路径（post 超时 / 没发布 / 短帧）**也要**写 idx30=0：tap_ready 不清的话，
- *      下一帧冻结时 RTL 只置 tap_drop、res_done 也可能残留 ⇒ 预览会一帧接一帧地
- *      回落到 ARM（看起来"软核再也没成功过"）。
- *   ② **何时启用**：`g_env_req`（只有 frame_send 的 ENV 分支置位）&& `g_env_on`
- *      && `g_ns==1024` && `want==1024` && 不是 FEATX/RVZ 占用 tap 的帧 && 能力满足。
+ *      失败路径（post 超时 / 没发布 / 短帧 / pad 失败）**也要**写 idx30=0：tap_ready
+ *      不清的话，下一帧冻结时 RTL 只置 tap_drop、res_done 也可能残留 ⇒ 预览会一帧接
+ *      一帧地回落到 ARM（看起来"软核再也没成功过"）。
+ *   ② **何时启用（P2b：NS 泛化到 [128,1024]）**：`g_env_req`（只有 frame_send 的
+ *      ENV 分支置位）&& `g_env_on` && `NS∈[128,1024]` && `want==g_ns`
+ *      && 不是 FEATX/RVZ 占用 tap 的帧 && ETS/BODE 不在扫 && 能力满足。
  *      能力 = `RTL_CAPS.bit5`（ENV_TASK）&& `bit4`（邮箱软核可达）&&
  *      `featver == RV_DISPATCH_FEATVER`。**老位流（无 bit5）**：只读一次 caps 就
  *      返回，**不碰 tap/task**（idx32/idx79/idx28/29/30 一笔不写、idx26..33 一个
- *      不读），直接走 ARM 参考 —— 与"老位流零额外 MMIO"的契约一致。
- *   ③ **短帧**（n<want）：tap 没录满，不发任务（发了也拿不到这一帧的结果），
- *      只清握手、回 ARM 参考。
+ *      不读），直接走 ARM 参考。NS<128 同样不启用（env_build 的"复制"语义，软核不接）。
+ *   ③ **pad 到 1024**：tap 只在"第 1024 个被弹出的样本"落盘时冻结（rv_zip 的
+ *      FRAME_N=1024 是硬编码）。NS<1024 时帧取满后再弹掉 `1024-NS` 个样本（`env_pad_to_tap`）：
+ *      它们**在帧之后**，不进 g_samp / 不进 alm / 不算帧；只为让 tap 冻结在 1024。
+ *      软核 body 按 k=step 只读 tap 前 128*step 个样本（其余是 pad，忽略）——
+ *      与 ARM `env_build(g_samp, NS)` 的 step=NS/128、只覆盖前 128*step 点**逐桶相等**。
+ *      NS=1024 时 pad=0。短帧（n<want）不 pad、不发任务。
  * 读结果区用 PS 视角：写 idx28=字地址、读 idx29=该字（与 rvz_fetch 同一读法）；
- * 读 idx30 交叉校验 res_len == 128；`(max<<16)|min` 12 位码、每 8 点一桶。 */
+ * 读 idx30 交叉校验 res_len == 128；`(max<<16)|min` 12 位码、每 step 点一桶。 */
 #define ENV_TASK_DONE_MS 50U   /* 台子实测 task 4 < 1 ms；50 ms 只兜"分派器卡住" */
 
 /* 这一颗位流 + 这一份镜像能不能跑 task 4。老位流先看 caps.bit5：没有就**不再读
@@ -4652,21 +4686,59 @@ static int env_task_capable(void)
     return 1;
 }
 
+/* ★ v1.16.0 P2b：把帧后面多余的样本弹出并丢弃，直到 tap 录满 1024（= 第 1024 个被
+ * 弹出的样本落盘那一拍冻结）。总是弹 `SCOPE_NS_MAX - want` 个（want∈[128,1024]；
+ * NS=1024 时 0 个）：
+ *   · 只动 FIFO（ADC_CTL.POP）与 tap 的录制；**不写 g_samp、不进 alm/帧计数**；
+ *   · 这些样本在帧之后 ⇒ 软核读 tap 前 128*step 个时读到的仍是 g_samp[0..128*step)；
+ *   · 有界等待（每样本最多 SCOPE_FIFO_GUARD 次 ADC_ST 轮询，与 fifo_drain 同一把尺子）：
+ *     FIFO 空/超时就放弃并返回 -1 ⇒ 调用方写 idx30=0 清握手、回 ARM 参考（绝不挂死）。
+ * ★ 为什么 pad 必须在 drain 之后：早弹会把帧前的样本算进 pad、帧本身反而被挤掉；
+ *   不 pad 则 tap 永远不冻结 ⇒ 软核拿不到这一帧（res_done 不置）⇒ 白等 50 ms。 */
+static int env_pad_to_tap(u32 want)
+{
+    u32 pad, i, guard;
+
+    if (want >= SCOPE_NS_MAX) { return 0; }       /* NS=1024：不用 pad */
+    pad = (u32)SCOPE_NS_MAX - want;
+    for (i = 0U; i < pad; i++) {
+        guard = 0U;
+        while (((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) == 0U)
+               && (guard < SCOPE_FIFO_GUARD)) { guard++; }
+        if (guard >= SCOPE_FIFO_GUARD) { return -1; }   /* FIFO 空：放弃（回 ARM） */
+        mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP)); /* 只弹，不动 en/blk */
+    }
+    return 0;
+}
+
 /* 取帧之后：post task 4 → 等 ACK done → 读 128 字 → 应答。quiet=1（此刻 CAP/PRE
  * 已经准备发二进制帧流，一个 ASCII 字节都不能插进去）。
  * 不返回错误码：结果落在 g_envrv_got；frame_send 据此定 rv/bad/arm。
  * 失败路径一律写 idx30=0 清握手（见上面 ①）。 */
 static void env_rv_fetch(u32 n, u32 want)
 {
-    u32 epoch = 0U, st, len, i;
+    u32 epoch = 0U, st, len, i, step;
     int rc;
 
     g_envrv_got = 0U;
     if (n < want) {
-        mmio_wr(IDX_RV_RES_LEN, 0U);           /* 短帧：只清握手，不发任务 */
+        mmio_wr(IDX_RV_RES_LEN, 0U);           /* 短帧：不 pad、不发任务，只清握手 */
         return;
     }
-    rc = rv_task_post(RV_TASK_ENV, 0U, 1U, &epoch);
+    /* pad 到 1024（NS<1024 时）—— 必须在 post 之前把 tap 喂满冻结。 */
+    if (env_pad_to_tap(want) != 0) {
+        mmio_wr(IDX_RV_RES_LEN, 0U);
+        return;
+    }
+    /* k = step = NS/128 ∈ 1..8（NS 已被启用条件限在 [128,1024]）。 */
+    step = want / SCOPE_ENV_PAIRS;
+    if ((step < 1U) || (step > (u32)RV_ENV_STEP_MAX)) {
+        mmio_wr(IDX_RV_RES_LEN, 0U);
+        return;
+    }
+    /* 任务字 = RV_TASK_WORD(RV_TASK_ENV, epoch, step)：rv_task_post 的 k_frames 参数
+     * 就写进 idx79[31:24]（= k = step；不是 n/1024）。quiet=1：不在帧流里插 ASCII。 */
+    rc = rv_task_post(RV_TASK_ENV, step, 1U, &epoch);
     if (rc == 0) { rc = rv_task_wait(RV_TASK_ENV, epoch, ENV_TASK_DONE_MS, 1U); }
     if (rc != 0) {
         mmio_wr(IDX_RV_RES_LEN, 0U);
@@ -4684,8 +4756,14 @@ static void env_rv_fetch(u32 n, u32 want)
         return;
     }
     for (i = 0U; i < SCOPE_ENV_PAIRS; i++) {
+        u32 w;
+
         mmio_wr(IDX_RV_RES_ADDR, i);           /* PS 视角：写地址 */
-        g_envrv_words[i] = mmio_rd(IDX_RV_RES_DATA);   /* 读 idx29 = 该字 */
+        w = mmio_rd(IDX_RV_RES_DATA);          /* 读 idx29 = 该字 */
+        /* 暂存到 g_env 上半区（min,max 交错；预览帧 [0..255] 是 ARM 参考）：
+         * 结果字 = (max << 16) | min、12 位码 ⇒ 拆成两个 u16。不另占 512 B OCM。 */
+        g_env[(u32)SCOPE_ENV_VALS + (2U * i)]      = (u16)(w & 0xFFFFU);
+        g_env[(u32)SCOPE_ENV_VALS + (2U * i) + 1U] = (u16)((w >> 16) & 0xFFFFU);
     }
     mmio_wr(IDX_RV_RES_LEN, 0U);               /* 应答（= rvz_ack）：清 res_done/tap_ready */
     g_envrv_got = 1U;
@@ -4804,18 +4882,28 @@ static u32 frame_grab(u32 want)
         g_rvz_drc      = 0U;
 #endif
     }
-    /* ★ v1.16.0：ENV 预览帧要不要走软核 task 4 —— 在**排空之前**定下来（后面
-     * flush 之后要立刻 arm）。六条全成立才启用，任一不成立都回 ARM 参考：
+    /* ★ v1.16.0（P2b：NS 泛化）：ENV 预览帧要不要走软核 task 4 —— 在**排空之前**
+     * 定下来（后面 flush 之后要立刻 arm）。条件全成立才启用，任一不成立都回 ARM 参考：
      *   ① g_env_req（只有 frame_send 的 ENV 路径置位）且 g_env_on 还开着；
-     *   ② 这一帧真的是 1024 点（want==1024 且 g_ns==1024）——tap 只在 1024 点冻结；
+     *   ② **NS∈[128,1024]**（`SCOPE_ENV_NS_MIN..SCOPE_NS_MAX`）且这一帧就是 NS 点
+     *      （want==g_ns）；step=NS/128∈1..8 交给软核。NS<128 走 ARM（env_build 的
+     *      "复制"语义，软核不接）；NS=1024 时 pad=0、step=8；
      *   ③ 不是 FEATX 取帧（FEATX_TAP_ACTIVE：tap 归 task 3）；
      *   ④ 不是 RVZ 取帧（rvz_try：开发构建里 RVZ 优先占 tap，ENV 让路回 ARM；
      *      产品构建整条 RVZ 路径不编，rvz_try 恒 0）；
-     *   ⑤ 能力满足：RTL_CAPS.bit5 && bit4 && featver==常驻分派器（老位流不碰 tap/task）；
-     *   ⑥ 顺序：这是"决定"，真正的 idx30=0 + idx32=1 在 fifo_flush_stale() 之后。 */
+     *   ⑤ ETS/BODE 扫描期间不启用（与 RVZ 同一条"扫描里别碰 tap"的策略）；
+     *   ⑥ **块门控（PROD 2）且 NS<1024** 不启用：RTL 的 blk_stop 让 FIFO 每块只收
+     *      frame_ns=g_ns 个样本就停写 ⇒ 取满 NS 点后**凑不出** pad 所需的 1024-NS 个
+     *      （pad 会空等 guard 再失败）；直接回 ARM 参考（NS=1024 时 drain 就是整块，
+     *      pad=0，仍可走软核）；
+     *   ⑦ 能力满足：RTL_CAPS.bit5 && bit4 && featver==常驻分派器（老位流不碰 tap/task）；
+     *   ⑧ 顺序：这是"决定"，真正的 idx30=0 + idx32=1 在 fifo_flush_stale() 之后。 */
     if ((g_env_req != 0U) && (g_env_on != 0U)
-        && (want == SCOPE_NS_MAX) && (g_ns == SCOPE_NS_MAX)
-        && (FEATX_TAP_ACTIVE() == 0)) {
+        && (g_ns >= (u32)SCOPE_ENV_NS_MIN) && (g_ns <= (u32)SCOPE_NS_MAX)
+        && (want == g_ns)
+        && (FEATX_TAP_ACTIVE() == 0)
+        && (g_ets_busy == 0U) && (BODE_BUSY() == 0U)
+        && !((g_blk_mode != 0U) && (g_ns < (u32)SCOPE_NS_MAX))) {
 #if SCOPE_RVZIP_EN
         if (rvz_try == 0U)
 #endif
@@ -4872,7 +4960,9 @@ static u32 frame_grab(u32 want)
          *     直接被旧值放行；tap_ready 还挂着则这一帧冻结时 RTL 只置 tap_drop。
          *   · 写 idx32=1：武装 tap（值任意）。必须在 flush **之后**、drain **之前**
          *     （早了录进排空丢掉的陈旧样本；晚了整帧已弹完、一个点都录不到）。
-         * 这两个顺序与 rvz_ack/rvz_arm、FEATX 的 ack/arm 逐字同源。 */
+         * 这两个顺序与 rvz_ack/rvz_arm、FEATX 的 ack/arm 逐字同源。
+         * ★ P2b：NS<1024 时 drain 完 NS 点后还要 pad 弹掉 1024-NS 个（见 env_rv_fetch /
+         *   env_pad_to_tap）—— 那一笔在 drain 之后、post 之前，不在本块里。 */
         mmio_wr(IDX_RV_RES_LEN, 0U);
         mmio_wr(IDX_RV_RES_ST, 1U);
     }
@@ -4939,13 +5029,22 @@ static u32 frame_grab(u32 want)
      * 软核的 body 一进去就写 idx28 取帧（RTL 只在 tap_ready=1 时受理，而 tap_ready
      * 要等第 1024 个样本被弹出才立起来）；早投 ⇒ 取不到帧 ⇒ 发布被 tap_busy 挡掉。
      * 与 RVZ/FEATX 同一位置、同一条理由。env_try 与 rvz_try/FEATX 互斥（见上面的
-     * 判定），所以这里不会出现"同一帧两个任务抢 tap"。 */
+     * 判定），所以这里不会出现"同一帧两个任务抢 tap"。
+     * ★ P2b：env_rv_fetch 里先 pad 弹掉 1024-NS 个（NS<1024 时；NS=1024 时 pad=0）让
+     *   tap 录满冻结，再投 task 4（k=step）。pad 样本不进 g_samp/alm/帧（本函数
+     *   返回值 n 仍是 NS 点那一帧）。 */
     if (env_try != 0U) { env_rv_fetch(n, want); }
     return n;
 }
 
-/* 把 n 个样本压成 SCOPE_ENV_PAIRS 对 MIN/MAX（n 不够时就近复制），
- * 结果交错存 g_env：[0]=min0 [1]=max0 [2]=min1 ...，全 12 位不缩放。 */
+/* 把 n 个样本压成 SCOPE_ENV_PAIRS 对 MIN/MAX，结果交错存 g_env：
+ *   [0]=min0 [1]=max0 [2]=min1 ...，全 12 位不缩放。
+ * 口径（v1.16.0 P2b 与软核 task 4 对齐，别改）：
+ *   · n >= 128：step = n/128；桶 p 覆盖 [p*step, p*step+step)，**只覆盖前 128*step 点**
+ *     （尾部 n-128*step 点丢弃）—— 如 NS=233→step=1 只用前 128 点；NS=1022→step=7
+ *     只用前 896 点；NS=1024→step=8 用满。软核按 k=step 读 tap 前 128*step 个样本，
+ *     与这里逐桶相等。
+ *   · n < 128：复制语义（桶 p 取 s[p % n] 的 min=max=v）—— 软核不接（NS<128 走 ARM）。 */
 static void env_build(const u16 *s, u32 n)
 {
     u32 p, i, step;
@@ -4974,11 +5073,12 @@ static void env_build(const u16 *s, u32 n)
 }
 
 /* ★ v1.16.0：ENV 帧的"软核结果 vs ARM 参考"核对与定档（方案 A）。
- * 前置：g_env[] 刚由 env_build(g_samp, n) 填好 = **ARM 参考**；
- *       g_envrv_got=1 表示这一帧的 frame_grab 真的取回了软核 task 4 的 128 字
- *       （g_envrv_words[]，(max<<16)|min）。
+ * 前置：g_env[0..255] 刚由 env_build(g_samp, n) 填好 = **ARM 参考**；
+ *       g_envrv_got=1 表示这一帧的 frame_grab 真的取回了软核 task 4 的 128 字；
+ *       那 128 字（min,max 交错）暂存在 g_env 上半区 [SCOPE_ENV_VALS..+255]
+ *       （见 g_env 声明；不另占 OCM）。
  * 结果（同时写 STAT 的 envrv=）：
- *   got=0（老位流 / NS!=1024 / 短帧 / 任务失败或超时 / RVZ 或 FEATX 占了 tap）
+ *   got=0（老位流 / NS<128 / 短帧 / pad 失败 / 任务失败或超时 / RVZ 或 FEATX 占了 tap）
  *       ⇒ envrv=arm，帧体用 ARM 参考（g_env 原样）；
  *   got=1 且 128 桶逐桶相等
  *       ⇒ envrv=rv，**把 g_env 换成软核结果**（= 用软核结果发帧；与参考逐字节相同）；
@@ -4995,22 +5095,18 @@ static void envrv_finish(void)
         return;
     }
     for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
-        u32 w = g_envrv_words[p];
+        u32 mn = (u32)g_env[(u32)SCOPE_ENV_VALS + (2U * p)];
+        u32 mx = (u32)g_env[(u32)SCOPE_ENV_VALS + (2U * p) + 1U];
 
-        if (((w & 0xFFFFU) != (u32)g_env[2U * p])
-            || (((w >> 16) & 0xFFFFU) != (u32)g_env[(2U * p) + 1U])) {
-            same = 0U;
-        }
+        if ((mn != (u32)g_env[2U * p]) || (mx != (u32)g_env[(2U * p) + 1U])) { same = 0U; }
     }
     if (same == 0U) {
         g_envrv_state = (u8)ENVRV_BAD;   /* 参考保持原样 = 用 ARM 参考发帧 */
         return;
     }
     for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
-        u32 w = g_envrv_words[p];
-
-        g_env[2U * p]        = (u16)(w & 0xFFFFU);
-        g_env[(2U * p) + 1U] = (u16)((w >> 16) & 0xFFFFU);
+        g_env[2U * p]        = g_env[(u32)SCOPE_ENV_VALS + (2U * p)];
+        g_env[(2U * p) + 1U] = g_env[(u32)SCOPE_ENV_VALS + (2U * p) + 1U];
     }
     g_envrv_state = (u8)ENVRV_RV;
 }
@@ -11475,11 +11571,22 @@ static void hscript_write(u32 off, const char *bytes, u32 n)
  * 发出去的帧体。这样"两边一起错"不可能变绿。 */
 #define HENV_FRAME_BYTES (SCOPE_PKT_OVERHEAD + (2U * SCOPE_ENV_VALS))   /* 13+512=525 */
 
-/* ARM 参考（n=1024 时 step=8；n=512 时 step=4 —— 与 env_build 同口径）。 */
+/* ARM 参考（与 env_build 同口径）：n≥128 时 step=n/128、桶 p 覆盖 [p*step,p*step+step)
+ * （只覆盖前 128*step 点，尾部丢弃；n=1024→8、512→4、233→1、1022→7）；
+ * n<128 时复制（桶 p 取 src[p%n] 的 min=max=v）—— 软核不接，只给 NS<128 的回落帧对账。 */
 static void henv_ref(const u32 *src, u32 n, u16 *out)
 {
     u32 p, i, step = n / SCOPE_ENV_PAIRS;
 
+    if (n < SCOPE_ENV_PAIRS) {
+        for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
+            u16 v = (u16)(src[p % n] & SCOPE_ADC_MASK);
+
+            out[2U * p]        = v;
+            out[(2U * p) + 1U] = v;
+        }
+        return;
+    }
     for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
         u16 mn = 0xFFFFU, mx = 0U;
 
@@ -15650,32 +15757,44 @@ int main(void)
 
     /* =========================================================================
      * ★ v1.16.0：预览包络（ENV 1）走软核 task 4 + ARM 参考核对/回落 + STAT envrv
-     * 假硬件：core_v22 的 RTL_CAPS = 0x0000_163F（bit5=ENV_TASK + bit4 邮箱可达）、
+     * ★ v1.16.0 P2b：NS 泛化到 [128,1024] —— task 4 的 k=step=NS/128（1..8），
+     *   drain NS 点后再 pad 弹掉 1024-NS 点让 tap 录满冻结；软核只读 tap 前 128*step 点；
+     *   NS<128 仍走 ARM（env_build 的复制语义）；NS=64 与短帧都回落 arm。
+     * 假硬件：core_v23 的 RTL_CAPS = 0x0000_173F（core 23 + bit5 ENV_TASK + bit4 邮箱可达；
+     *   旧 core_v22 = 0x163F，bit5 也在但旧 dispatcher 只认 k=0 ⇒ k=step 被拒 ⇒ 自动回落）、
      * 常驻分派器（featver 0x46540003，`RVLOAD dispatch` 装进 IROM ⇒ g_host_rv_img=3）、
-     * 假 task 4 = host_env_serve（§3a：读冻结 tap、8 点一桶、结果字 (max<<16)|min
-     * 推 idx29、idx30=128 发布；tap_ready=0 时 ACK done 但不发布）。
+     * 假 task 4 = host_env_serve(step)（§3a：读冻结 tap 前 128*step 点、step 点一桶、
+     *   结果字 (max<<16)|min 推 idx29、idx30=128 发布；tap_ready=0 时 ACK done 但不发布）。
+     * 假板 tap 在"第 1024 个被弹出的样本"落盘时冻结（host_zip_freeze）⇒ 只有 drain+pad
+     *   正好 1024 pops 才会发布；漏 pad 就会 arm（判据 ⑤ 的 envrv=rv 就是在证明 pad 生效）。
      * ★ host 是**开发构建**（SCOPE_RVZIP_EN=1，RVZ 分支在编）：只要 idx33=MAGIC 且
      *   featver=分派器，RVZ 就先占 tap（契约：开发构建里 FEATX/RVZ 优先，ENV 回 ARM）。
      *   要测 ENV 真拿到 tap 的路径，夹具把 idx33 拨 0 + g_host_tap_force=1（模拟
-     *   产品构建里 RVZ 整段不编、但 core_v22 的 tap 硬件仍在）；判据 ⑧ 再把 idx33
+     *   产品构建里 RVZ 整段不编、但 core_v23 的 tap 硬件仍在）；判据 ⑧ 再把 idx33
      *   拨回 MAGIC，验证 RVZ 占 tap 时 ENV 确实回落 ARM。
-     * 八类判据（task-17）：
-     *   ① core_v22 + ENV1 + NS1024：envrv=rv，帧 128 对 == 软核结果 == ARM 参考；
+     * 判据（task-17 的八类 + task-22 的 NS 泛化）：
+     *   ① core_v23 + ENV1 + NS1024：envrv=rv，k=8，帧 128 对 == 软核结果 == ARM 参考；
      *   ② 注入软核结果错 1 桶：envrv=bad，发出去的帧 == ARM 参考（不静默错）；
      *   ③ 注入 task 超时/无 ACK：envrv=arm，帧仍正确、不挂死、下一帧恢复；
      *      （另钉 res_done 残留：旧 res_done=1 + 本次不发布 ⇒ 必须 arm，不许拿旧值）
      *   ④ 老位流（无 bit5）：envrv=arm，tap/task 零额外写；
-     *   ⑤ NS=512：envrv=arm，不 arm/不发 task；
+     *   ⑤ NS∈{512,233,128,1022}：envrv=rv，k=step（4/1/1/7），帧==参考，pad 后 tap 冻结；
+     *   ⑤b NS=64（<128）：envrv=arm，不 arm/不 pad/不发 task，帧==参考（复制语义）；
+     *   ⑤c 短帧（n<NS）：envrv=arm、握手清干净、不 pad，下一帧恢复 rv；
+     *   ⑤d core_v22 旧 dispatcher（只认 k=0）：k=step 回 err ⇒ 自动回落 arm、下一帧恢复；
      *   ⑥ ENV 0：envrv=none，无 task；
      *   ⑦ 非预览命令（MEAS）即使 ENV 1 也不 arm/task/改 envrv；
      *   ⑧ 开发构建 FEATX/RVZ 占用 tap 时 ENV 回落 ARM。
      * 另钉：假板去重（同一任务字重写不重跑）与 epoch（每帧换 epoch 才重跑）、
-     *   失败后握手已清（res_done/tap_ready=0，下一帧还能冻结）、task 字 k=0。
+     *   失败后握手已清（res_done/tap_ready=0，下一帧还能冻结）、task 字 k=step。
      * ====================================================================== */
     {
         u16 ref[SCOPE_ENV_VALS];
         u32 arms0, tasks0, writes0, envruns0, pub0, wlast = 0U, ops0;
         const u32 caps22 = (22U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                         | RTL_CAP_RV_TASK | RTL_CAP_DEEP_FEED | RTL_CAP_CPU_RD_EXT
+                         | RTL_CAP_RV_TASK_OK | RTL_CAP_ENV_TASK;
+        const u32 caps23 = (23U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
                          | RTL_CAP_RV_TASK | RTL_CAP_DEEP_FEED | RTL_CAP_CPU_RD_EXT
                          | RTL_CAP_RV_TASK_OK | RTL_CAP_ENV_TASK;
 
@@ -15688,6 +15807,7 @@ int main(void)
         g_host_zip_badlen = 0U;
         g_host_env_bad_bucket = 0U;
         g_host_env_no_publish = 0U;
+        g_host_env_old_dispatch = 0U;
         g_host_rv_ack_dead = 0U;
         g_host_tap_force = 0U;
         g_host_zip_ver = RV_ZIP_VER_MAGIC;
@@ -15701,18 +15821,18 @@ int main(void)
                       && (strstr(g_out, " rec=") < strstr(g_out, " envrv=none"))
                       && (henv_stat_ends("none") != 0));
 
-        /* ---- 1) core_v22 夹具：caps=0x163F + 常驻分派器 + tap 可用（RVZ 让位）---- */
-        g_host_rtl_caps = caps22;
+        /* ---- 1) core_v23 夹具：caps=0x173F + 常驻分派器 + tap 可用（RVZ 让位）---- */
+        g_host_rtl_caps = caps23;
         g_host_tap_force = 1U;
         hsend("RVLOAD dispatch");
-        bad += hcheck("ENV fixture: core_v22 caps = 0x163F + dispatcher image loaded",
-                      (g_last_rc == 0U) && (g_host_rtl_caps == 0x163FU)
+        bad += hcheck("ENV fixture: core_v23 caps = 0x173F + dispatcher image loaded",
+                      (g_last_rc == 0U) && (g_host_rtl_caps == 0x173FU)
                       && (strstr(g_out, "featver=0x46540003") != NULL));
         g_host_zip_ver = 0U;         /* idx33=0 ⇒ rvz_feature()=NONE，ENV 才拿得到 tap */
         rvz_feat_forget();
         hsend("ENV 1");
 
-        /* ---- ① core_v22 + ENV1 + NS1024：envrv=rv，帧==软核==参考 ---- */
+        /* ---- ① core_v23 + ENV1 + NS1024：envrv=rv，k=8，帧==软核==参考 ---- */
         host_fifo_fill(1024U);
         henv_ref(g_host_src, 1024U, ref);
         arms0 = g_host_tap_arms;
@@ -15732,9 +15852,9 @@ int main(void)
                       && (g_host_task_runs == (tasks0 + 1U))
                       && (g_host_rv_task_writes == (writes0 + 1U))
                       && (g_host_pub_cnt == (pub0 + 1U)));
-        bad += hcheck("ENV1 rv: task word = {k=0, epoch, task=4} (k must be 0)",
+        bad += hcheck("ENV1 rv: task word = {k=8 (step), epoch, task=4} (k = NS/128 = 8)",
                       ((g_host_rv_task & 0xFFFFU) == (u32)RV_TASK_ENV)
-                      && ((g_host_rv_task >> 24) == 0U));
+                      && (((g_host_rv_task >> 24) & 0xFFU) == 8U));
         {
             u32 p, okcs = 1U;
 
@@ -15854,43 +15974,144 @@ int main(void)
                       (g_host_zip_ops == ops0) && (g_host_tap_arms == arms0)
                       && (g_host_rv_task_writes == writes0) && (g_host_env_runs == envruns0));
 
-        /* ---- ⑤ NS=512：不启用（tap 只在 1024 点冻结）⇒ envrv=arm，不 arm/不发 task ---- */
-        g_host_rtl_caps = caps22;
+        /* ---- ⑤ NS∈[128,1024] 走软核：k=step=NS/128；drain NS + pad(1024-NS) 让 tap 冻结 ----
+         * 每个 NS 钉三件事：① 帧 525 B 且 128 对 == ARM 参考（step=n/128，只用前 128*step 点）、
+         * 软核结果 128 字逐桶 == 参考；② 只 arm 1 次、task 4 跑 1 次、发布 +1、任务字
+         * k=step（512→4、233→1、128→1、1022→7）；③ STAT envrv=rv 且 ack 清干净。
+         * NS=233/1022 不是 128 的整数倍：参考与软核都只覆盖前 128*step 点（233→前 128、
+         * 1022→前 896），pad 把 tap 喂到 1024 才冻结（漏 pad 就等不到发布 ⇒ envrv 不会是 rv）。*/
+        g_host_rtl_caps = caps23;
         g_host_zip_ver = 0U;
         rvz_feat_forget();
-        hsend("NS 512");
+        {
+            static const u32 ns_tab[4] = { 512U, 233U, 128U, 1022U };
+            u32 ti;
+
+            for (ti = 0U; ti < 4U; ti++) {
+                u32 ns = ns_tab[ti], step = ns / 128U;
+                char cmd[24], what[128];
+
+                (void)snprintf(cmd, sizeof cmd, "NS %u", (unsigned)ns);
+                hsend(cmd);
+                arms0 = g_host_tap_arms;
+                writes0 = g_host_rv_task_writes;
+                envruns0 = g_host_env_runs;
+                pub0 = g_host_pub_cnt;
+                host_fifo_fill(1024U);
+                henv_ref(g_host_src, ns, ref);
+                hsend("CAP");
+                printf("\n");
+                (void)snprintf(what, sizeof what,
+                               "ENV NS=%u rv: k=%u (step), 1 arm/pub, 525 B frame == ARM reference",
+                               (unsigned)ns, (unsigned)step);
+                bad += hcheck(what, (g_last_rc == 0U) && (henv_frame_eq(ref) != 0)
+                                    && (g_host_tap_arms == (arms0 + 1U))
+                                    && (g_host_env_runs == (envruns0 + 1U))
+                                    && (g_host_pub_cnt == (pub0 + 1U))
+                                    && (g_host_rv_task_writes == (writes0 + 1U))
+                                    && (((g_host_rv_task >> 24) & 0xFFU) == step)
+                                    && ((g_host_rv_task & 0xFFFFU) == (u32)RV_TASK_ENV));
+                {
+                    u32 p, okcs = 1U;
+
+                    for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
+                        u32 w2 = ((u32)ref[(2U * p) + 1U] << 16) | (u32)ref[2U * p];
+
+                        if (g_host_res[p] != w2) { okcs = 0U; }
+                    }
+                    (void)snprintf(what, sizeof what,
+                                   "ENV NS=%u rv: 128 softcore words == reference (step %u, first %u pts)",
+                                   (unsigned)ns, (unsigned)step, (unsigned)(128U * step));
+                    bad += hcheck(what, okcs != 0U);
+                }
+                hsend("STAT");
+                (void)snprintf(what, sizeof what,
+                               "ENV NS=%u rv: STAT envrv=rv; ack cleared res_done/tap_ready",
+                               (unsigned)ns);
+                bad += hcheck(what, (henv_stat_ends("rv") != 0)
+                                    && (g_host_res_done == 0U) && (g_host_tap_ready == 0U)
+                                    && (g_host_res_len == SCOPE_ENV_PAIRS));
+            }
+        }
+
+        /* ---- ⑤b NS=64（<128）：走 ARM（env_build 复制语义），不 arm / 不 pad / 不发 task ---- */
+        hsend("NS 64");
         arms0 = g_host_tap_arms;
         writes0 = g_host_rv_task_writes;
         envruns0 = g_host_env_runs;
+        pub0 = g_host_pub_cnt;
         host_fifo_fill(1024U);
-        henv_ref(g_host_src, 512U, ref);
+        henv_ref(g_host_src, 64U, ref);
         hsend("CAP");
         printf("\n");
-        bad += hcheck("ENV NS=512: 525 B envelope frame == ARM reference (512 pts, step 4)",
+        bad += hcheck("ENV NS=64 (<128): ARM fallback, frame == reference (replication, 525 B)",
                       (g_last_rc == 0U) && (henv_frame_eq(ref) != 0));
         hsend("STAT");
-        bad += hcheck("ENV NS=512: STAT envrv=arm, no tap arm / no task 4",
+        bad += hcheck("ENV NS=64: envrv=arm; no tap arm / no pad / no task 4",
                       (henv_stat_ends("arm") != 0)
-                      && (g_host_tap_arms == arms0)
-                      && (g_host_rv_task_writes == writes0)
-                      && (g_host_env_runs == envruns0));
+                      && (g_host_tap_arms == arms0) && (g_host_rv_task_writes == writes0)
+                      && (g_host_env_runs == envruns0) && (g_host_tap_arm == 0U)
+                      && (g_host_pub_cnt == pub0));
         hsend("NS 1024");
 
-        /* ---- ⑤b 短帧（n=512 < want=1024）：tap 没录满 ⇒ 不发任务，回 ARM 参考 ---- */
-        hsend("ENV 1");
+        /* ---- ⑤c 短帧（n=512 < NS=1024）：不 pad、不发 task，握手清干净，下一帧恢复 ---- */
         arms0 = g_host_tap_arms;
         envruns0 = g_host_env_runs;
         host_fifo_fill(512U);
         henv_ref(g_host_src, 512U, ref);
         hsend("CAP");                    /* 只要到 512 点：env_try=1 已 arm，但 n<want */
         printf("\n");
-        bad += hcheck("ENV short frame (n=512 < want=1024): frame == ARM reference (525 B)",
+        bad += hcheck("ENV short frame (n=512 < NS=1024): frame == ARM reference (525 B)",
                       (g_last_rc == 0U) && (henv_frame_eq(ref) != 0));
         hsend("STAT");
-        bad += hcheck("ENV short frame: envrv=arm, no task 4 posted (tap was armed, not frozen)",
+        bad += hcheck("ENV short frame: envrv=arm, no task 4, handshake cleared (no pad)",
                       (henv_stat_ends("arm") != 0)
                       && (g_host_env_runs == envruns0)
-                      && (g_host_tap_arms == (arms0 + 1U)));
+                      && (g_host_tap_arms == (arms0 + 1U))
+                      && (g_host_res_done == 0U) && (g_host_tap_ready == 0U));
+        host_fifo_fill(1024U);
+        henv_ref(g_host_src, 1024U, ref);
+        envruns0 = g_host_env_runs;
+        hsend("CAP");
+        printf("\n");
+        bad += hcheck("ENV short-frame recovery: next frame envrv=rv, k=8, frame == reference",
+                      (g_last_rc == 0U) && (henv_frame_eq(ref) != 0)
+                      && (g_host_env_runs == (envruns0 + 1U))
+                      && (((g_host_rv_task >> 24) & 0xFFU) == 8U));
+        hsend("STAT");
+        bad += hcheck("ENV short-frame recovery: STAT envrv=rv",
+                      henv_stat_ends("rv") != 0);
+
+        /* ---- ⑤d core_v22 旧 dispatcher（只认 k=0）：k=step 回 err ⇒ 自动回落 ARM、不挂死 ---- */
+        g_host_rtl_caps = caps22;
+        g_host_zip_ver = 0U;
+        rvz_feat_forget();
+        g_host_env_old_dispatch = 1U;
+        arms0 = g_host_tap_arms;
+        envruns0 = g_host_env_runs;
+        pub0 = g_host_pub_cnt;
+        host_fifo_fill(1024U);
+        henv_ref(g_host_src, 1024U, ref);
+        hsend("CAP");
+        printf("\n");
+        bad += hcheck("ENV old core_v22 dispatcher (k=0 only): k=8 err -> frame == ARM reference",
+                      (g_last_rc == 0U) && (henv_frame_eq(ref) != 0)
+                      && (g_host_env_runs == envruns0) && (g_host_pub_cnt == pub0)
+                      && (g_host_tap_arms == (arms0 + 1U))
+                      && (((g_host_rv_task >> 24) & 0xFFU) == 8U));
+        hsend("STAT");
+        bad += hcheck("ENV old core_v22 dispatcher: envrv=arm, handshake cleared (safe fallback)",
+                      (henv_stat_ends("arm") != 0)
+                      && (g_host_res_done == 0U) && (g_host_tap_ready == 0U));
+        g_host_env_old_dispatch = 0U;
+        host_fifo_fill(1024U);
+        henv_ref(g_host_src, 1024U, ref);
+        envruns0 = g_host_env_runs;
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("ENV after old-dispatcher fallback: next frame back to envrv=rv",
+                      (g_last_rc == 0U) && (henv_stat_ends("rv") != 0)
+                      && (g_host_env_runs == (envruns0 + 1U)));
 
         /* ---- ⑥ ENV 0：envrv=none，无 task 4 ---- */
         hsend("ENV 0");
@@ -15925,7 +16146,7 @@ int main(void)
                       henv_stat_ends("none") != 0);
 
         /* ---- ⑧ 开发构建：RVZ / FEATX 占用 tap 时 ENV 回落 ARM ---- */
-        g_host_rtl_caps = caps22;
+        g_host_rtl_caps = caps23;
         g_host_zip_ver = RV_ZIP_VER_MAGIC;
         rvz_feat_forget();
         host_fifo_fill(1024U);
@@ -15987,6 +16208,7 @@ int main(void)
         g_host_tap_force = 0U;
         g_host_env_bad_bucket = 0U;
         g_host_env_no_publish = 0U;
+        g_host_env_old_dispatch = 0U;
         g_host_rv_ack_dead = 0U;
         hsend("RVLOAD");
         hsend("ENV 0");

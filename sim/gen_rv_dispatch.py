@@ -52,7 +52,8 @@ Task word  (`idx79 RV_TASK`, PS write / soft-core read via the second read view)
                             It is what makes "the same task again" a NEW request:
                             the dispatcher de-dupes on the whole 32-bit word, so
                             {task, epoch} is the request identity.
-    idx79[31:24]  **k = n / 1024** (1..128) for task 0x0002; 0 otherwise.
+    idx79[31:24]  **k** = n / 1024 (1..128) for task 0x0002; **step = n / 128
+                            (1..8)** for task 0x0004; 0 otherwise.
                             n is a *runtime* value (FMT 6 must work for every
                             PRE: n = 1024..131072), so it cannot be baked into
                             the image and it cannot come from the IROM descriptor
@@ -61,8 +62,12 @@ Task word  (`idx79 RV_TASK`, PS write / soft-core read via the second read view)
                             the register the envelope body already uses for n.
                             Task 0x0003 takes **no k** (its frame is the 1024
                             samples of the frozen tap; k != 0 -> err).
-                            Task 0x0004 (preview envelope) also takes **no k**
-                            (same frozen 1024-sample tap frame; k != 0 -> err).
+                            Task 0x0004 (preview envelope) takes **k = step**:
+                            the PS computes step = n/128 = g_ns/128 (the same
+                            integer division as ARM `env_build()`), 1..8 for
+                            n = 128..1024; the dispatcher puts step in **s4**
+                            (like task 2 puts n there) and body_env reads the
+                            first 128*step tap samples.  k = 0 or k > 8 -> err.
 
     `RV_TASK_WORD(task, epoch, k)` in sw/ps/rv_dispatch_prog.h builds this word.
 
@@ -89,9 +94,14 @@ Same rv_zip result area and the same idx28/29/30 protocol as FEATX:
     idx29 = x    push one of the 128 result words
     idx30 = 128  publish: idx30 reads back 128, idx32.res_done = 1, tap_busy = 0
 
-Each result word is `(max << 16) | min` over one bucket of 8 samples (12-bit
-codes, no left alignment); result word p = bucket p = samples [8p, 8p+7],
-p = 0..127.  This is the soft-core twin of the ARM `env_build()` packed word:
+Each result word is `(max << 16) | min` over one bucket of **step** samples
+(12-bit codes, no left alignment); result word p = bucket p = samples
+[p*step, p*step+step), p = 0..127.  `step` is the task word's k field (1..8):
+the body only reads the first 128*step tap samples (the rest of the frozen
+frame is ignored / pad).  With k=8 that is all 1024 samples (the old fixed
+behaviour); k=4 covers 512, k=1 covers 128 -- exactly ARM `env_build()`'s
+`step = n / 128` with the tail beyond 128*step dropped.
+This is the soft-core twin of the ARM `env_build()` packed word:
 `g_env[2p]` (min) sits in the low half, `g_env[2p+1]` (max) in the high half.
 If the PS posts task 4 without a frozen frame (`tap_ready = 0`), the body still
 runs and ACKs done, but `idx28 = 0` is not accepted (tap_busy stays 0) and the
@@ -203,8 +213,9 @@ TASK_FEATX = 0x0003              # v1.13.0 / M.3: FEATX through the task word
 TASK_ENV   = 0x0004              # v1.16.0: preview envelope through the task word
 
 FEATX_ITEMS = 10                 # result area words the FEATX body publishes
-ENV_BUCKETS = 128                # result words the ENV body publishes (= 1024 / 8)
-ENV_STEP    = 8                  # samples per bucket (n = 1024 / pairs = 128)
+ENV_BUCKETS = 128                # result words the ENV body publishes (= n / step)
+ENV_STEP_MIN = 1                 # k = step = n/128, 1..8 for n = 128..1024
+ENV_STEP_MAX = 8                 # k = 8 -> n = 1024 (all 1024 tap samples)
 
 TASK_EPOCH_SHIFT = 16            # idx79[23:16]
 TASK_K_SHIFT     = 24            # idx79[31:24]
@@ -349,10 +360,13 @@ def _dispatcher_asm():
     a("jal ra, ack_wr")
     a("j body_featx")
 
-    # ---- ENV (v1.16.0): preview envelope, no n either, frame = frozen tap --
+    # ---- ENV (v1.16.0): preview envelope; k = step = n/128 (1..8), goes in s4 -
     a.label("take_env")
-    a("srli t3, t0, %d" % TASK_K_SHIFT)          # k
-    a("bnez t3, ack_err")                        # ENV 不带 n
+    a("srli t3, t0, %d" % TASK_K_SHIFT)          # k = step
+    a("beqz t3, ack_err")                        # step must be >= 1 (n >= 128)
+    a("li t4, %d" % ENV_STEP_MAX)
+    a("bltu t4, t3, ack_err")                    # step > 8 -> n > 1024
+    a("mv s4, t3")                               # s4 = step <- the body's input
     a("lui t2, 0x1000")                          # bit24 busy
     a("jal ra, ack_wr")
     a("j body_env")
@@ -416,11 +430,14 @@ _LAST_ENV_ASM = None
 def build_env_body():
     """One-shot preview-envelope body for the resident dispatcher (task 0x0004).
 
-    Returns (words, park_index).  Reads the frozen 1024-sample rv_zip tap frame
-    through idx26/idx27 (left aligned 16-bit words; 12-bit code = word >> 4),
-    folds every 8 samples into one bucket (bucket p = samples [8p, 8p+7]),
-    pushes 128 result words `(max << 16) | min` (12-bit codes) through idx29
-    and publishes idx30 = 128.
+    Returns (words, park_index).  Reads the frozen rv_zip tap frame through
+    idx26/idx27 (left aligned 16-bit words; 12-bit code = word >> 4).  **step
+    arrives in s4** from the dispatcher (k = step = n/128, 1..8): the body
+    folds `step` samples into one bucket (bucket p = samples
+    [p*step, p*step+step)), so only the first 128*step tap samples are read
+    (the rest of the frozen frame is ignored / pad -- same tail-drop as ARM
+    `env_build()`), pushes 128 result words `(max << 16) | min` (12-bit codes)
+    through idx29 and publishes idx30 = 128.
 
     `idx28 = 0` resets the result write pointer and "takes the frame": the RTL
     accepts that only when tap_ready=1 (clears tap_ready, sets tap_busy), and
@@ -440,7 +457,7 @@ def build_env_body():
     # tap_ready=1; it also sets tap_busy, which lets the idx30 publish through).
     a("sw x0, 0x70(s1)")               # MM_RES_ADDR = 28*4
     a("li s2, %d" % ENV_BUCKETS)       # buckets left
-    a("li s4, %d" % ENV_STEP)          # samples per bucket
+    # s4 = step (1..8) is the dispatcher's input -- do NOT overwrite it here.
     a("mv s3, x0")                     # tap address a = 0
     a.label("env_outer")
     a("li s5, 0xFFFF")                 # min = 0xFFFF (lui+addi)
@@ -460,7 +477,7 @@ def build_env_body():
     a.label("env_max_ok")
     a("addi s3, s3, 1")                # a++
     a("addi s7, s7, 1")                # i++
-    a("bltu s7, s4, env_inner")        # while i < 8
+    a("bltu s7, s4, env_inner")        # while i < step (s4)
     a("slli t1, s6, 16")               # max << 16
     a("or t1, t1, s5")                 # (max << 16) | min
     a("sw t1, 0x74(s1)")               # MM_RES_DATA = 29*4: push one result word
@@ -476,21 +493,25 @@ def build_env_body():
     return a.assemble(), labels["dispatch_park"] // 4
 
 
-def env_ref_words(taps):
+def env_ref_words(taps, step=ENV_STEP_MAX):
     """Reference for task 0x0004 (independent of the RV32I text above).
 
     1024 left-aligned tap words -> 128 words `(max << 16) | min` over buckets
-    of 8 samples, 12-bit codes.  This is the packed form of the ARM
-    `env_build()` output: `g_env[2p] = min`, `g_env[2p+1] = max`.
+    of `step` samples (bucket p = [p*step, p*step+step)), 12-bit codes; only the
+    first 128*step samples are used (tail dropped).  This is the packed form of
+    the ARM `env_build()` output with `step = n/128`: `g_env[2p] = min`,
+    `g_env[2p+1] = max`.
     """
-    if len(taps) != ENV_BUCKETS * ENV_STEP:
+    if len(taps) != ENV_BUCKETS * ENV_STEP_MAX:
         raise ValueError("env_ref_words: expected 1024 samples, got %d" % len(taps))
+    if not (ENV_STEP_MIN <= step <= ENV_STEP_MAX):
+        raise ValueError("env_ref_words: step %r outside 1..8" % (step,))
     out = []
     for p in range(ENV_BUCKETS):
-        base = p * ENV_STEP
+        base = p * step
         mn = 0xFFFF
         mx = 0
-        for i in range(ENV_STEP):
+        for i in range(step):
             v = (taps[base + i] >> 4) & 0xFFF
             if v < mn:
                 mn = v
@@ -628,8 +649,9 @@ def write_header(path, words):
         " *              publishes its 10 features into the rv_zip result area)",
         " *   [%d..%d) ENV preview-envelope body (build_env_body;"
         % (lay["env_at"], lay["env_at"] + lay["env_len"]),
-        " *              reads the same frozen 1024-sample tap frame and",
-        " *              publishes 128 buckets of {max<<16 | min} via idx28/29/30)",
+        " *              step = k in s4 (1..8): reads the first 128*step samples",
+        " *              of the frozen tap frame and publishes 128 buckets of",
+        " *              {max<<16 | min} via idx28/29/30)",
         " *   [1024..1280)   RVZ CRC32 table (word 1024 is absolute in the body)",
         " *",
         " * RVLOAD it ONCE, then switch functions by writing idx79:",
@@ -639,7 +661,8 @@ def write_header(path, words):
         " *           0x0004 ENV preview envelope (v1.16.0) / 0x0000 idle",
         " *     epoch PS request counter (8 bit, PS increments per request)",
         " *     k     n/1024 for task 0x0002 (1..128, n = 1024..131072);",
-        " *           task 0x0001/0x0003/0x0004 take no k (k != 0 -> err ACK)",
+        " *           step = n/128 for task 0x0004 (1..8, n = 128..1024; k = 0 or",
+        " *           k > 8 -> err ACK); task 0x0001/0x0003 take no k (k != 0 -> err)",
         " *   idx80 = {reserved[31:27]=0, err[26], done[25], busy[24],",
         " *            epoch[23:16], task[15:0]}",
         " * PS: write idx79, wait ACK[15:0]==task && ACK[23:16]==epoch && ACK[24]==1",
@@ -652,8 +675,10 @@ def write_header(path, words):
         " * ENV (task 4) result area: the body writes idx28=0 (wptr=0, takes the",
         " *     frozen tap frame -- the PS must arm idx32 and drain one frame",
         " *     first), pushes 128 words via idx29 and publishes idx30=128.",
-        " *     Result word p (0..127) = (max << 16) | min of samples [8p, 8p+7],",
-        " *     12-bit codes (== the ARM env_build() pairs, packed); the PS reads",
+        " *     k (= idx79[31:24]) is step = n/128 (1..8); result word p (0..127)",
+        " *     = (max << 16) | min of samples [p*step, p*step+step), 12-bit codes,",
+        " *     and only the first 128*step tap samples are read (tail dropped,",
+        " *     same as ARM env_build()); the PS reads",
         " *     the 128 words through the PS view (write idx28=word, read idx29).",
         " *     If no frame was frozen (tap_ready=0) the body ACKs done but the",
         " *     publish is dropped by the tap_busy gate (res_done stays 0).",
@@ -675,9 +700,11 @@ def write_header(path, words):
         "/* task 0x0003 (FEATX): result area holds this many 32-bit feature words */",
         "#define RV_FEATX_ITEMS %dU" % FEATX_ITEMS,
         "",
-        "/* task 0x0004 (ENV): 128 buckets x 8 samples, one packed word per bucket */",
+        "/* task 0x0004 (ENV): 128 buckets x k samples; k = idx79[31:24] = step = n/128 (1..8) */",
         "#define RV_ENV_ITEMS %dU" % ENV_BUCKETS,
-        "#define RV_ENV_STEP %dU" % ENV_STEP,
+        "#define RV_ENV_STEP_MIN %dU" % ENV_STEP_MIN,
+        "#define RV_ENV_STEP_MAX %dU" % ENV_STEP_MAX,
+        "#define RV_ENV_STEP %dU      /* = RV_ENV_STEP_MAX (legacy name) */" % ENV_STEP_MAX,
         "",
         "/* idx79 field shifts / limits */",
         "#define RV_TASK_EPOCH_SHIFT %d" % TASK_EPOCH_SHIFT,
@@ -1142,14 +1169,15 @@ def selftest():
         "FEATX ten features == feat10_ref (got %r)" % (got,))
     chk(m.res_err == 0, "FEATX did not overflow/push-error the result area")
 
-    # -- 2c) task=4 {epoch 12} -> preview envelope (v1.16.0 / ENV) ----------
-    #     Same frozen tap frame as FEATX; the PS arms idx32 before posting, the
-    #     body's idx28=0 clears tap_ready / sets tap_busy, and the final
-    #     idx30=128 publish clears tap_busy again.  Result: 128 words
-    #     `(max << 16) | min` over 8-sample buckets, 12-bit codes.
+    # -- 2c) task=4 {epoch 12, k=step=8} -> preview envelope (v1.16.0 / ENV) --
+    #     k now carries step = n/128 (1..8): the dispatcher puts k in s4 and
+    #     body_env reads the first 128*step frozen-tap samples (bucket p =
+    #     samples [p*step, p*step+step)).  step=8 => n=1024 (all samples, the
+    #     old fixed behaviour).  PS arms idx32 before posting, body's idx28=0
+    #     clears tap_ready / sets tap_busy, final idx30=128 clears tap_busy.
     m.tap_ready = 1
     pub_before = m.pub_cnt
-    m.task = task_word(TASK_ENV, epoch=12)
+    m.task = task_word(TASK_ENV, epoch=12, k=8)
     n = m.run_until(lambda mm: (mm.ack & 0xFFFF) == TASK_ENV and (mm.ack >> 24) & 1,
                     limit=5000, what="ack busy for task 4")
     chk(n < 5000, "task=4 taken (busy=1) after %d instructions" % n)
@@ -1165,24 +1193,24 @@ def selftest():
         "ENV publish cleared tap_busy (tap_busy=0 after idx30=128)")
     chk(m.wptr == ENV_BUCKETS,
         "ENV pushed exactly %d result words through idx29" % ENV_BUCKETS)
-    want_env = env_ref_words(tap)
+    want_env = env_ref_words(tap, 8)
     bad = [i for i in range(ENV_BUCKETS) if m.res[i] != want_env[i]]
     chk(not bad,
-        "ENV 128 buckets == env_ref_words(tap) (first bad %s)" % (bad[:4],))
+        "ENV step=8 128 buckets == env_ref_words(tap, 8) (first bad %s)" % (bad[:4],))
     chk(m.res_err == 0, "ENV did not overflow/push-error the result area")
 
-    # -- 2c-bis) ENV de-dupe: same {task=4, epoch=12} -> must not run ------
+    # -- 2c-bis) ENV de-dupe: same {task=4, epoch=12, k=8} -> must not run --
     ack_before, pub_before = m.ack, m.pub_cnt
     log_before, wptr_before = len(m.ack_log), m.wptr
-    m.task = task_word(TASK_ENV, epoch=12)          # identical 32-bit word
+    m.task = task_word(TASK_ENV, epoch=12, k=8)     # identical 32-bit word
     m.run(3000)
     chk(m.ack == ack_before and m.pub_cnt == pub_before
         and m.wptr == wptr_before and len(m.ack_log) == log_before,
-        "ENV de-dupe: same {task=4, epoch=12} written twice -> no second run")
+        "ENV de-dupe: same {task=4, epoch=12, k=8} written twice -> no second run")
 
     # -- 2c-ter) ENV re-request: same task + NEW epoch -> must run again ----
     m.tap_ready = 1
-    m.task = task_word(TASK_ENV, epoch=13)
+    m.task = task_word(TASK_ENV, epoch=13, k=8)
     m.run_until(lambda mm: (mm.ack & 0xFFFF) == TASK_ENV and (mm.ack >> 25) & 1
                 and ((mm.ack >> 16) & 0xFF) == 13,
                 limit=400000, what="ENV epoch 13")
@@ -1193,7 +1221,30 @@ def selftest():
     chk(m.res[:ENV_BUCKETS] == want_env,
         "ENV re-request runs again and produces the same 128 buckets")
 
-    # -- 2c-quater) ENV with NO frozen frame: body runs, publish is dropped --
+    # -- 2c-quater) ENV with step=4 (n=512) and step=1 (n=128) ---------------
+    #     k = step is a RUNTIME input in s4: step=4 reads only the first 512 tap
+    #     samples, step=1 the first 128 (buckets are 4 / 1 samples wide).  Each
+    #     must equal its own reference AND differ from step=8, otherwise the
+    #     body would still be hard-wired to 8.
+    for step, ep in ((4, 14), (1, 15)):
+        m.tap_ready = 1
+        pub_before = m.pub_cnt
+        m.task = task_word(TASK_ENV, epoch=ep, k=step)
+        m.run_until(lambda mm, ep=ep: (mm.ack & 0xFFFF) == TASK_ENV
+                    and (mm.ack >> 25) & 1 and ((mm.ack >> 16) & 0xFF) == ep,
+                    limit=400000, what="ENV step=%d" % step)
+        f = ack_fields(m.ack)
+        want_s = env_ref_words(tap, step)
+        bad = [i for i in range(ENV_BUCKETS) if m.res[i] != want_s[i]]
+        chk(f["epoch"] == ep and f["done"] == 1 and m.pub_cnt == pub_before + 1
+            and m.res_len == ENV_BUCKETS and m.tap_busy == 0,
+            "ENV step=%d (n=%d): ACK done, len=128, one publish, tap_busy=0"
+            % (step, step * ENV_BUCKETS))
+        chk(not bad and want_s != want_env,
+            "ENV step=%d: 128 buckets == env_ref_words(tap, %d), differ from step=8 "
+            "(first bad %s)" % (step, step, bad[:4]))
+
+    # -- 2c-quinquies) ENV with NO frozen frame: body runs, publish dropped --
     #     tap_ready=0 => the body's idx28=0 is not accepted (tap_busy stays 0)
     #     => the final idx30=128 is dropped by the rv_zip tap_busy gate; the ACK
     #     is still done.  This is why the PS must judge success by
@@ -1201,12 +1252,12 @@ def selftest():
     m.tap_ready = 0
     pub_before = m.pub_cnt
     len_before = m.res_len
-    m.task = task_word(TASK_ENV, epoch=15)
+    m.task = task_word(TASK_ENV, epoch=16, k=8)
     m.run_until(lambda mm: (mm.ack & 0xFFFF) == TASK_ENV and (mm.ack >> 25) & 1
-                and ((mm.ack >> 16) & 0xFF) == 15,
+                and ((mm.ack >> 16) & 0xFF) == 16,
                 limit=400000, what="ENV without frozen frame")
     f = ack_fields(m.ack)
-    chk(f["epoch"] == 15 and f["done"] == 1 and m.pub_cnt == pub_before
+    chk(f["epoch"] == 16 and f["done"] == 1 and m.pub_cnt == pub_before
         and m.res_len == len_before,
         "ENV without a frozen frame (tap_ready=0): ACK done, publish dropped "
         "(pub_cnt %d, res_len %d)" % (m.pub_cnt, m.res_len))
@@ -1280,7 +1331,8 @@ def selftest():
     expect_err(task_word(TASK_DEEP, epoch=7, k=129), "deep with k=129")
     expect_err(task_word(TASK_ZIP, epoch=8, k=2), "RVZ with k=2 (RVZ takes no n)")
     expect_err(task_word(TASK_FEATX, epoch=12, k=1), "FEATX with k=1 (FEATX takes no n)")
-    expect_err(task_word(TASK_ENV, epoch=14, k=1), "ENV with k=1 (ENV takes no n)")
+    expect_err(task_word(TASK_ENV, epoch=17, k=0), "ENV with k=0 (step must be 1..8)")
+    expect_err(task_word(TASK_ENV, epoch=18, k=9), "ENV with k=9 (step > 8 -> n > 1024)")
     expect_err(task_word(0x0007, epoch=9), "unknown task 7")
 
     # -- 8) idle task 0 ------------------------------------------------------

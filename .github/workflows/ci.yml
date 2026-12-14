@@ -50,7 +50,7 @@
 #     （tb_axil_slave_ps / tb_acq_engine / tb_trig_gate / tb_rec_mmio_cap /
 #     tb_rv_prog / tb_rv_task / tb_rv_dispatch_prog），其余 10 套见上。
 #   * 实测耗时（本机，2026-12-07，空闲机器）：tb_rv_task 0.23 s（7 pass）；
-#     tb_rv_dispatch_prog 85.5 s（编译 0.38 s + 仿真 85.1 s，100 pass）。
+#     tb_rv_dispatch_prog ~116 s（编译 0.38 s + 仿真 ~115 s，116 pass）。
 #     90 s 是"要不要放进 CI"的红线，它压线通过；若哪天想给 CI 减重，
 #     第一个该删的就是 tb_rv_dispatch_prog（它在 offline_gate 里恒跑，
 #     不会因此失去覆盖）。
@@ -634,10 +634,10 @@ jobs:
 
       # D1 (core_v15)：常驻分派器 —— 一次 RVLOAD 之后，每次功能切换只是往 idx79
       # 写一个任务字。真 myCPU + 整块 board_top，是"1 字换功能"唯一的硬证据。
-      # 实测 **85.5 s**（编译 0.38 s + 仿真 85.1 s，100 pass，2026-12-07 本机），
+      # 实测 **~116 s**（编译 0.38 s + 仿真 ~115 s，116 pass，2026-12-07 本机），
       # 卡在 90 s 红线下；CI runner 更慢，所以它单独成步、放在最后，任何一步先红
       # 都不会白等它。若要给 CI 减重，第一个删它（offline_gate 里恒跑）。
-      - name: tb_rv_dispatch_prog (expect 100 pass / 0 fail)
+      - name: tb_rv_dispatch_prog (expect 116 pass / 0 fail)
         if: hashFiles('sim/tb_rv_dispatch_prog.sv') != '' && hashFiles('board/board_top.sv') != '' && hashFiles('board/rv_bridge.sv') != '' && hashFiles('sim/prog_dispatch.hex') != ''
         continue-on-error: false
         shell: pwsh
@@ -664,8 +664,8 @@ jobs:
           $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
           if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
           $line = ("$($hit[-1])").Trim()
-          if ($line -ne '== RESULT: 100 pass / 0 fail ==') {
-            throw "$tb : expected '== RESULT: 100 pass / 0 fail ==', got '$line'"
+          if ($line -ne '== RESULT: 116 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 116 pass / 0 fail ==', got '$line'"
           }
           Write-Host "$tb OK: $line"
 

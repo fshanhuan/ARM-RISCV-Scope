@@ -341,14 +341,27 @@ typedef signed long long   s64;
  *   task 字 [31:24] 必须为 0（FEATX 没有 k；帧长固定 SCOPE_NS_MAX=1024）。 */
 #define RV_TASK_FEATX     0x0003U
 #define RV_FEATX_ITEMS    10U      /* 结果区里的特征字数（== RV_ITEM_COUNT） */
-/* ★ v1.16.0：预览包络走 task 4（core_v22 / RTL_CAPS.bit5 = RTL_CAP_ENV_TASK）。
+/* ★ v1.16.0：预览包络走 task 4（core_v22 起 / RTL_CAPS.bit5 = RTL_CAP_ENV_TASK）。
  *   `sw/ps/rv_dispatch_prog.h` 由 sim/gen_rv_dispatch.py 生成时定义 RV_TASK_ENV；
  *   这里 `#ifndef` 兜底，生成头还没重生成时也能编（值必须与契约一致：0x0004）。
- *   任务字 = RV_TASK_WORD(RV_TASK_ENV, epoch, 0)（k **必须** 0；k!=0 ⇒ 软核回 ACK err）。
- *   结果区：128 字 = 1024 点 / 8 点一桶，字 = (max << 16) | min（12 位码，无左对齐），
- *   与 ARM env_build() 在 n=1024 时（step=8）逐桶相等。 */
+ *   ★ P2b（v1.16.0 收口，core_v23）：**k = step = g_ns/128 ∈ 1..8**（不是 0！）：
+ *     任务字 = RV_TASK_WORD(RV_TASK_ENV, epoch, step)；软核只读 tap 前 128*step 个样本，
+ *     每 step 点一桶、128 桶、结果字 (max<<16)|min（12 位码，无左对齐）。
+ *     k=0 或 k>8 ⇒ 软核回 ACK err、不跑体（旧 core_v22 dispatcher 只认 k=0）——
+ *     固件因此把"core_v22 + k=step"的 ACK err 当普通失败处理：清握手、回 ARM 参考，
+ *     不会挂死，也不会发错帧（老位流/老镜像自动回落）。
+ *   NS 覆盖：软核只接 NS∈[128,1024]（step = NS/128；ARM env_build 的 n≥128 口径）；
+ *     NS<128 走 ARM（env_build 的"复制"语义），不 arm tap / 不 pad / 不发 task 4。
+ *     注意 NS 与 128*step 不必相等（如 NS=233 ⇒ step=1，只用前 128 点；NS=1022 ⇒
+ *     step=7，只用前 896 点）—— ARM 参考与软核读的都是"前 128*step 个样本"，逐桶相等。 */
 #ifndef RV_TASK_ENV
 #define RV_TASK_ENV       0x0004U
+#endif
+/* task 4 的 k 上限（= 1024/128）。新生成头若自带 RV_ENV_STEP_MAX 用它的；没有就兜底。
+ * 固件只用这一个名字判 k 域；不要用旧头的 RV_ENV_STEP（旧头里它是"1024 点固定 step=8"
+ * 的说明常量，语义已变，别再引用）。 */
+#ifndef RV_ENV_STEP_MAX
+#define RV_ENV_STEP_MAX   8U
 #endif
 
 #define RV_ACK_TASK_MASK  0x0000FFFFU
@@ -972,6 +985,10 @@ typedef signed long long   s64;
 #define SCOPE_SAMP_MAX    (SCOPE_NS_MAX * 2U)   /* 2048 */
 #define SCOPE_ENV_PAIRS   128U      /* 预览包络的**对数**（= ns/2；见 §6 的取舍） */
 #define SCOPE_ENV_VALS    (SCOPE_ENV_PAIRS * 2U)  /* 帧头 ns 字段 = 256 个 u16 */
+/* ★ v1.16.0 P2b：软核预览包络的 NS 下限。`env_build()` 在 n≥128 时是 step=n/128 分桶、
+ * 只覆盖前 128*step 点；n<128 时退化成"复制"（p%n）⇒ 软核不接（NS<128 走 ARM 参考）。
+ * 上界是 SCOPE_NS_MAX；step = g_ns/128 ∈ 1..8（== RV_ENV_STEP_MAX）。*/
+#define SCOPE_ENV_NS_MIN  128U
 /* ---- v3.11（J1）：FMT 6 的桶数与帧数（**契约数字**，不是实现细节）-------------
  *   BUCKETS 1024  软核算的桶数（固定；G = n/1024 = 每桶点数）
  *   FRAMES  2     回包的帧数（每帧 ns=1024 ⇒ payload 2048 B ⇒ 整包 2061 = PKT_MAX）

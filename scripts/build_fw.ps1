@@ -146,13 +146,13 @@ if (-not $FwVer)  { $FwVer  = [string]$env:FW_VER }
 if (-not $FwVer)  { $FwVer  = Get-GitTagVersion }
 if (-not $FwVer)  { $FwVer  = '1.0.0' }
 if (-not $BitTag) { $BitTag = [string]$env:BIT_TAG }
-# ★ v1.16.0：缺省位流标签 = **当前源树状态**（`core_v22` —— ENV_TASK 那颗：
-#   （软核 task 4 = 预览包络：tap 1024 点 → 128 对 MIN/MAX；ARM 每帧参考核对+回落）
-#   `RTL_CAPS` 核心号 22（`0x0000_163F`），bit2 = DEEP_FEED / bit5 = ENV_TASK）。
+# ★ v1.16.0：缺省位流标签 = **当前源树状态**（`core_v23` —— ENV_TASK 那颗：
+#   （软核 task 4 = 预览包络：NS 128..1024，k=step=NS/128，读 tap 前 128*step 点 → 128 对；ARM 每帧参考核对+回落）
+#   `RTL_CAPS` 核心号 23（`0x0000_173F`），bit2 = DEEP_FEED / bit5 = ENV_TASK）。
 #   以前缺省是 `core_w5ai`：不带 -BitTag 编出来的固件会印 `bit=core_w5ai`，
 #   与板上那颗对不上 —— 而 `fw=/bit=` 这串正是"三件套同源"的自证（见 docs/位流与构建清单 §4）。
 #   要编历史固件仍可显式 `-BitTag core_v18`（或设 `$env:BIT_TAG`）。
-if (-not $BitTag) { $BitTag = 'core_v22' }
+if (-not $BitTag) { $BitTag = 'core_v23' }
 if (-not $XdcVer) { $XdcVer = [string]$env:XDC_VER }
 if (-not $XdcVer) { $XdcVer = 'v1' }
 

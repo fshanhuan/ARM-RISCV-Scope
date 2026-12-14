@@ -39,7 +39,7 @@
  *      证明这一位是承重的，不是装饰；
  *   T6 ABORT 清位：写 idx65 = ABORT（只带 bit2）⇒ deep_trigopen 回 0、done 清 0；
  *   T7 idx81 RTL_CAPS 的 bit0 = 1、bit2 = 1（DEEP_FEED）、bit5 = 1（ENV_TASK）、
- *      core 号 = 22（core_v22 整字 = 0x0000_163F；位定义见 rec_mmio 的
+ *      core 号 = 23（core_v23 整字 = 0x0000_173F；位定义见 rec_mmio 的
  *      localparam），且**写 idx81 不改变它**（只读）。
  *   T8 ★ core_v21：**FIFO 满且无人弹**时深存储照写 —— 不排空 FIFO 把 level 顶到
  *      1024，再喂 32 个转换：FIFO 写入数 0、level 不动、无 `deep_wr` 停顿
@@ -661,27 +661,28 @@ module tb_deep_trigopen;
     endtask
 
     /* =========================================================================
-     * T7：idx81 RTL_CAPS —— core_v22 起原型 = 0x0000_163F
-     *     （核心号 22 + bit2 DEEP_FEED + bit5 ENV_TASK）
+     * T7：idx81 RTL_CAPS —— core_v23 起原型 = 0x0000_173F
+     *     （核心号 23 + bit2 DEEP_FEED + bit5 ENV_TASK）
      * ====================================================================== */
     task automatic t7_rtl_caps;
         int v, v2;
         case_err = 0;
-        $display("---- T7: idx81 RTL_CAPS (core_v22 = 0x0000_163F), write has no effect ----");
+        $display("---- T7: idx81 RTL_CAPS (core_v23 = 0x0000_173F), write has no effect ----");
 
         rd32(7'd81, v);
-        $display("       (idx81 read = 0x%08x; core_v22 整字 = 0x0000_163F)", v);
+        $display("       (idx81 read = 0x%08x; core_v23 整字 = 0x0000_173F)", v);
         /* ★ T7 是**唯一**判整字的地方：能力位现在齐了（bit0/1/2/3/4 全 1），
-         *   core_v22 首次把 bit5 也置 1（低 5 位一个没变），所以直接钉 0x0000_163F
+         *   core_v22 首次把 bit5 也置 1（低 5 位一个没变），core_v23 只把核号
+         *   22→23（能力位仍一个没变），所以直接钉 0x0000_173F
          *   —— 核心号或任何能力位再动一位，这里立刻红。 */
-        chk("T7 RTL_CAPS whole word", v, 32'h0000_163F);
+        chk("T7 RTL_CAPS whole word", v, 32'h0000_173F);
         chk("T7 bit0 = deep_trigopen supported", (v >> 0) & 1, 1);
         /* ★ core_v21：bit2 = DEEP_FEED（深存储写使能解耦）。
          *   固件按 0x4 探这一位，位号是固件侧定死的 ⇒ 这里钉死 bit2。 */
         chk("T7 bit2 = DEEP_FEED (deep write decoupled)", (v >> 2) & 1, 1);
-        /* ★ core_v22：bit5 首次使用 = ENV_TASK（预览包络任务 0x0004，固件按 0x20 探）。 */
+        /* ★ core_v22 起：bit5 = ENV_TASK（预览包络任务 0x0004，固件按 0x20 探）。 */
         chk("T7 bit5 = ENV_TASK (preview envelope)", (v >> 5) & 1, 1);
-        chk("T7 core number [15:8] = 22",        (v >> 8) & 32'hFF, 22);
+        chk("T7 core number [15:8] = 23",        (v >> 8) & 32'hFF, 23);
         chk("T7 [31:16] reserved = 0",           (v >> 16) & 32'hFFFF, 0);
         chk("T7 [7:6] reserved = 0",             (v >> 6) & 32'h3, 0);
         /* ★ core_v15：bit4 = 邮箱在 CPU 侧可达（不是"寄存器存在"，那是 bit1 的事）。

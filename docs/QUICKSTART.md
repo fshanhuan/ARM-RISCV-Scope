@@ -1,4 +1,4 @@
-# QUICKSTART —— 三条命令上手（v1.15.0）
+# QUICKSTART —— 三条命令上手（v1.16.0）
 
 > 目标：**5 分钟内看到波形**，或者在没有板子的机器上**确认仓库是绿的**。
 > 细节都指向别的文档，这里只给最短路径。文档地图见 [`README.md`](README.md)。
@@ -40,8 +40,8 @@ cd ees331_scope2
 ```powershell
 # 先看它会做什么（不碰板子、不写文件）
 python tools\board_flash.py --dry
-# 真下载：位流 + ELF + ps7_init 一条龙（v1.15.0 的交付位流是 core_v21，显式给路径）
-python tools\board_flash.py --bit artifacts\core_v21\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit
+# 真下载：位流 + ELF + ps7_init 一条龙（v1.16.0 的交付位流是 core_v23，显式给路径）
+python tools\board_flash.py --bit artifacts\core_v23\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit
 # 或者用 capture.py 一条命令：flash + 预置命令 + 抓串口
 #   ★ capture.py **没有默认位流**：不给 --bit 只列出现有位流并 exit 2；
 #     --elf / --ps7 也都要给，少一个就会静默烧错东西
@@ -57,7 +57,7 @@ python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
 
 ```powershell
 python tools\jtag_shell.py --cmd "VER" --from-banner COM13
-#   期望： # VER fw=1.15.0 bit=core_v21 xdc=v1
+#   期望： # VER fw=1.16.0 bit=core_v23 xdc=v1
 python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 JTAG 邮箱）
 ```
 
@@ -69,6 +69,10 @@ python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 J
    差 +0.006% 属测量窗口噪声，别当故障）→ 时基对；`fshw` 掉到 **110,138 那种**
    才是 **FCLK0/ps7_init 配错**，不是"开机早期不稳"，等也不会好。
 3. `PLCHK ok=1` → PL/采集链活着；`lvl` 恒 0、`cnt` 不涨才是"PL 活着但没采"。
+4. 看预览包络是谁算的：`STAT` 行尾 `envrv=rv`（软核 task 4，ARM 已逐桶核对；`NS∈[128,1024]`）/
+   `arm`（ARM 回落：`NS<128`、短帧、老位流/`core_v22`、RVZ/FEATX 占 tap、ETS/BODE 扫描、`PROD 2`+`NS<1024`）/
+   `bad`（软核结果与参考不等，已发 ARM 参考）/ `none`（还没发过 ENV 帧或刚 `ENV 0`）。
+   **GUI 默认时基 2 ms ⇒ NS≈233**；`core_v23` + 固件 1.16.0 下应 `rv`，`NS 64` 应 `arm`（契约，不是故障）。
 
 ---
 
@@ -101,20 +105,23 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 - 想改寄存器/RTL：先看 [`寄存器表_v1.md`](寄存器表_v1.md)（**新号必须先登记**）；
 - 想知道"现在到底成没成"：[`上板记录_v1.md`](上板记录_v1.md) + `../README.md` 的"当前状态"；
 - 接手上手：**先读 [`结项_最终交付.md`](结项_最终交付.md)**（交付物 + 四个数字 + 已知限制 + 接手 M 清单）；
-  下一轮的具体任务见 [`交接_v1.15.0_与_后续计划.md`](交接_v1.15.0_与_后续计划.md) §5
-  （PL 流水 min/max → 100 MHz 提频 → 连续 Rolling，其余见该节表）。
+  下一轮的具体任务见 [`交接_v1.16.0_与_后续计划.md`](交接_v1.16.0_与_后续计划.md) §5
+  （深包络 / PL 对照 → 100 MHz 提频 → 连续 Rolling，其余见该节表）。
 - ★ **上板要区分两种固件**（身份表见 [`位流与构建清单.md`](位流与构建清单.md) §4，共三个身份）：发版与产品门槛用产品固件（`build_fw.ps1 -ProdMin`，20 条命令）；完整 23 条整跑
   与冻结区 B/C/E 用全量设备固件（`build_fw.ps1` 不带 `-ProdMin`，`board_regress.ps1 -Elf …`）。
   产品固件里 `RVLOAD`/`BODE`/`FEATX` → `404 no_such_cmd`，`AWG`/`DAC` 保留。
 
 ## 6. PC 上位机（Windows 安装包，无板也能看波形）
 
-Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.15.0-x64.exe`（附同名 `.sha256`；
-**不进主 zip**；源码 `APP_VERSION="1.15.0"`，安装包由 `scripts\build_scope_installer.ps1` 构建）。双击安装到当前用户（`PrivilegesRequired=lowest`，不需要管理员）→ 开始菜单
+Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.16.0-x64.exe`（附同名 `.sha256`；
+**不进主 zip**；源码 `APP_VERSION="1.16.0"`，安装包由 `scripts\build_scope_installer.ps1` 构建；
+**40,777,380 B，sha256 `3ED89571…2284AD78`**）。双击安装到当前用户（`PrivilegesRequired=lowest`，不需要管理员）→ 开始菜单
 「EES331 示波器」→「模拟演示」可以练习运行、停止、时基和触发，也可以回放 `.bin` 抓包。
 连板用「USB-JTAG 与串口」或「PL UART」。看到「板卡在线」后，点「运行」开始采集。
 用 USB-JTAG 时，可勾选「FPGA 未配置时自动下载」并选择解压后的板卡发布目录。程序用 Vivado 检查 FPGA 的 DONE 状态，确认未配置后才通过 XSDB 下载位流和 ARM 固件。
 自由采集时可勾选「显示同步」，让上位机把周期波形的上升沿对齐到画面起点。原始样点和导出时间轴保留原样。
+示波器页的「**包络引擎**」状态标签显示最近一个预览包络帧的来历：`rv`=软核·每帧与 ARM 核对 /
+`arm`=ARM 回落 / `bad`=核对失败回落 / `—`（还没有预览帧）。
 「深记录」页可单次触发、浏览全览包络和原始波形，并把抓包、CSV、截图和设置保存到同一目录。按键与读数说明见
 [`../tools/windows/UserGuide.txt`](../tools/windows/UserGuide.txt)。
 
@@ -125,9 +132,12 @@ python tools\scope_serial.py --sim                                   # GUI 演�
 python tools\scope_serial.py --sim --headless --frames 8 --out artifacts\logs\pc_sim.csv
 ```
 
-连板时板卡跑的是交付产品固件（`fw=1.15.0`，**20 条命令**）：`RVLOAD`/`BODE`/`FEATX` → `404 no_such_cmd`，
+连板时板卡跑的是交付产品固件（`fw=1.16.0`，**20 条命令**）：`RVLOAD`/`BODE`/`FEATX` → `404 no_such_cmd`，
 `AWG`/`DAC` 保留；命令栏按板卡 `HELP` 的列表用，别假设那三条存在。v1.15.0 起另有
 `REC <n> [t] [w]`（非阻塞武装深记录）与 `DEEPWIN <start> <len>`（按窗回读），
-`STAT` 行尾多一个 `rec=<armed>/<warm>/<done>/<early>/<trig>`。
+`STAT` 行尾多一个 `rec=<armed>/<warm>/<done>/<early>/<trig>`；**v1.16.0 起再追加
+`envrv=<none|arm|rv|bad>`（整行最后一个）**——预览包络（`ENV 1`）在 `NS∈[128,1024]` 时由软核 task 4 算
+（`k=step=NS/128`）、ARM 逐桶核对，其余情况（`NS<128`/短帧/老位流/`core_v22` 等）回落 ARM 并如实报 `arm`。
+命令条数不变（23 / 产品 20）。
 
 License: CC BY 4.0

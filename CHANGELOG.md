@@ -3,6 +3,139 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.16.0] - 2026-12-14
+
+**预览包络（`ENV 1`）改由软核常驻分派器 `task 4` 计算（终版位流 `core_v23`，`NS∈[128,1024]`）+ ARM 每帧参考核对/回落（固件 1.16.0 + PC 1.16.0）。**
+`RTL_CAPS` 核心号 **22→23**、整字 **`0x0000_173F`**（`core_v22` 首次置 bit5 = `ENV_TASK`；
+`core_v23` 保持能力位、只升核号；低 5 位 `1_1111`、bit2 `DEEP_FEED` 不变；RTL 只改 `RTL_CAPS` 一行常量）。
+位流内容变化来自**重新生成的 1280 字分派器镜像**：task 4 支持 **`NS∈[128,1024]`**，
+任务字 **`k = step = NS/128`（1..8）**；`dispatcher` 71→**74** + zip 120 + deep 30 + featx 78 +
+`body_env` 28→**27** = **329 字**；body 只读冻结 tap 的**前 `128*step` 个样本**，每 `step` 点一桶（128 桶）、
+尾部丢弃（与 ARM `env_build()` 的 `step=n/128` 逐桶相等）；**`NS<128` 回落 ARM**。
+固件 1.16.0 在预览帧上：清残留（`idx30=0`）→ arm tap → `fifo_drain(NS)` → **pad 弹掉 `1024−NS` 个样本让 tap 冻结**
+→ 投 `task 4`（`k=step`）→ 等 ACK done（quiet、50 ms）→ 读 128 字结果（`(max<<16)|min`）→ 与 ARM
+`env_build()` 参考**逐桶核对**：相等→发软核结果（`envrv=rv`）、不等→发参考并报 `bad`、
+不可用/失败/超时/老位流/首版 `core_v22`/`NS<128`/短帧/RVZ·FEATX 占 tap/ETS·BODE 扫描→发参考并报 `arm`；
+`ENV 0` 置 `none`；`STAT` 行尾追加 **`envrv=<none|arm|rv|bad>`**（整行最后）。
+**老位流（无 bit5）零额外 MMIO、直接回落 ARM**；`MEAS`/`FFT`/`BODE`/`ETS`/深存储等**非预览**调用
+不 arm tap / 不投 task 4 / 不改 `envrv`；`FMT 6`（深包络 task 2）**保持现状**。
+**PC 1.16.0** 新增「包络引擎」状态标签（`rv` = 软核·每帧与 ARM 核对 / `arm` = ARM 回落 /
+`bad` = 核对失败回落 / `—`），截图 `artifacts/demo/chk_env_engine_{rv,arm,bad}.png`；本版未再改，
+安装包 `EES331-Scope-Setup-1.16.0-x64.exe`（40,777,380 B / `3ED89571…2284AD78`）仍有效。
+**判据**：离线门禁 **47 项**（TB **17 套**；`tb_rv_dispatch_prog` 81→100→**116 pass**、`tb_rv_task` 7、
+`tb_deep_trigopen` 9）、host 自测 **591 ok / 0 fail**（实际执行 599；v1.15.0 是 536）、
+上板默认 **30 条**（`-SkipFrozen` 产品门槛 **22 条** = A5+D5+G3+H3+**I6**、`-Only F` 3 条；
+新增 **I 段 6 条**：NS 1024/512/233→`rv`、NS 64→`arm`、`ENV 0`→`none`、多帧→`rv`；
+判据本体 `diag/verify_env_rv.py`）。
+**上板迭代**（详见 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) **§39.4**）：首版 `core_v22`（只 NS=1024）
+首跑 **14/6** → 修 ENV `flags.bit0` + 接回 DAC→AD11 回环 → **20/20 + F 3/3** → 真板 GUI 联调发现默认
+时基 **NS=233** → 扩 NS + `core_v23` → 最终 **22/22 + F 3/3**（原文 §39.4.6）；**默认 30 条整跑未跑**。
+
+### 修复
+
+- **（自 v0.1.0-rebuild 起）`ENV 1` 预览包络帧从未置 `flags.bit0`（ENV）**：`frame_bin_env()` 原样写
+  flags，而预览分支只传 TRIG/OVF ⇒ **256 个交错 MIN/MAX 被标成普通 256 点 LE16 帧**
+  （帧长同为 525 B，长度/CRC 全对，只有这一位错）。v1.15 的 22 fps「包络预览」实际发的就是这种帧
+  —— 当时真板 GUI 检查只看勾选状态、没看帧 flags，所以漏到了 v1.16.0 的首轮上板才被
+  **I 段**（`diag/verify_env_rv.py`）抓住。v1.16.0 **修掉**：预览分支 `flags | SCOPE_FLAG_ENV`；
+  host `henv_frame_eq()` 与 W5A 回落判据都加上"**必须置 ENV 位**"。修后 I 段通过
+  （`CAP×3 + PRE 2` 5 帧全部 `rv`、每组 STAT `envrv=rv`；NS 512→`arm`、`ENV 0`→`none`；
+  ENV 帧 525 B/128 对合法）。**首跑 14/6 的另 3 条红（D.2/D.3/H.3）= 硬件回环没接，不是代码回归**：
+  `DAC 0`/`DAC 255` 下 ADC 三路 CH 都读到 ~1600 的悬空噪声；回环接回（`DAC 0→ADC≈5`、`DAC 255→ADC≈3133`）
+  后重跑 **D.2/D.3/H.3 全过**。
+- **首版 task 4 写死 NS=1024（GUI 默认时基 NS=233 用不上软核）**：真板 GUI 联调（首次失败现场；同名日志已被终版 12/0 重跑覆盖）
+  11 ok / 1 fail —— 预览包络期望 `envrv=rv`、实际 `arm`；GUI 默认时基 `0.2 ms/div × 10 = 2 ms` ⇒
+  NS≈233（不是 1024），首版 `g_ns==1024` 才启用 softcore ⇒ 真板 GUI 预览一律回落 ARM。
+  v1.16.0 **修掉**：task 4 支持 **`NS∈[128,1024]`**（`k=step=NS/128` 1..8；`NS<128` 回落 ARM）、
+  固件 `env_pad_to_tap()` pad 到 1024、`core_v23` 重出位流；I 段扩到 6 条并加入 **NS=233**（I.3）与
+  **NS=64**（I.4）；PC 1.16.0 无需改动。
+
+### 变更
+
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核心号 **22→23** ⇒ 整字 **`0x0000_173F`**
+  （`{16'h0000, 8'd23, 3'b001, 5'b1_1111}`；低 5 位 `1_1111`、bit4、bit5 一个没变；bit2 仍是 `DEEP_FEED`）。
+  **RTL 只改这一行常量**。位号固件侧定死 `RTL_CAP_ENV_TASK = 0x20`（**不要改位号**）。
+- **`sim/gen_rv_dispatch.py` / `sim/prog_dispatch.hex` / `sw/ps/rv_dispatch_prog.h`**：task 4 支持
+  任意 `NS∈[128,1024]`：`dispatcher` 71→**74** 字（`k=step` 校验 1..8、`k=0` 或 `k>8` ⇒ ACK err 不跑体、
+  `step` 送进 **s4**）+ zip 120 + deep 30 + featx 78 + **`body_env` 28→27** = **329 字**
+  （全部 < word 1024，CRC 表 1024..1279 不变；仍是 1280 字镜像）。body：`s4=step`；先写 `idx28=0`
+  取帧（`tap_ready=1` 才受理）→ 读 `idx26/27` 的 tap（`v = data >> 4`）→ 桶 p = `[p*step, p*step+step)`、
+  128 桶、**只读前 `128*step` 个样本（尾部丢弃）** → `(max<<16)|min` 逐字写 `idx29` ×128 → 写 `idx30=128`
+  发布。`RV_TASK_ENV 0x0004U` / `RV_ENV_ITEMS 128U` / `RV_ENV_STEP_MAX 8U`；
+  `gen_rv_dispatch.py --selftest` 的 step=8/4/1、k=0/9 用例全过。
+- **`sw/ps/scope_v1.c` / `scope_v1.h`**：预览包络走 task 4（方案 A）+ NS 泛化 + ARM 参考核对/回落：
+  - 启用条件：`ENV 1` ∧ `NS∈[128,1024]` ∧ `want==g_ns` ∧ 非 FEATX/RVZ 取帧 ∧ 非 ETS/BODE 扫描 ∧
+    `RTL_CAPS.bit5=ENV_TASK` ∧ `bit4` ∧ `FEATVER==0x46540003` ∧ tap 未被 RVZ/FEATX 占用；
+  - **只有 `res_done==1 && res_len==128 && res_err==0` 才算发布成功**（只看 ACK done 不够）；
+  - `NS<1024` 时 `env_pad_to_tap()` 再弹掉 `1024−NS` 个样本让 tap 冻结（不进 `g_samp`/不算帧）；
+  - `k = step = NS/128` 投任务；`NS<128` / 短帧 / pad 失败 / 超时 / 未发布 / `core_v22` 回 err ⇒
+    清握手、回 ARM 参考（`envrv=arm`）；
+  - `ENV 0` 清回 `none`；`env_build()` 留在固件里做参考与回退（**不是死代码**）；
+  - `STAT` 行尾追加 `envrv=<none|arm|rv|bad>`（整行最后；`rec=` 仍是它前面的一个）；
+  - **命令表不变**（**23 条 / 产品 20 条**）；host 自测 **536→591 ok**（实际执行 599），0 fail；
+    新增判据覆盖 `envrv` 四态、丢发布回退、FEATX/RVZ 占 tap 回落、`ENV 0` 清状态、去重/重请求、
+    ENV 帧 `flags.bit0` 必置、NS 1024/512/233/1022/64 与短帧、旧 `core_v22` dispatcher 回落与恢复。
+- **`sim/tb_rv_dispatch_prog.sv`**：task 4 扩到 step=8/4/1 三档（128 桶逐桶 == TB 独立参考、且三档结果
+  不同）+ 去重（同 `{task=4,epoch=12,k=8}`）+ 新 epoch 重跑 + `k=0`/`k=9` 拒绝 ⇒ **81→100→116 pass**
+  （真 myCPU + 真 board_top）。
+- **`sim/tb_rv_task.sv`**：核心号断言 21→22→**23** 并钉 `RTL_CAPS.bit5`（`0x0000_173F`）⇒ **7 pass**。
+- **`sim/tb_deep_trigopen.sv`**：`idx81` 断言升 `0x0000_163F`→**`0x0000_173F`** ⇒ **9 pass**。
+- **`diag/verify_env_rv.py`（新增）**：解析抓包 `.bin`，判 **I.1–I.6**（NS 1024→`rv`、NS 512→`rv`、
+  NS 233→`rv`、NS 64→`arm`、`ENV 0`→`none`、多帧稳态→`rv`）；带 `--selftest`（正/反例）。
+- **`scripts/board_regress.ps1`**：**I 段 6 条**（默认参与）；默认总数 **28→30**，`-SkipFrozen` 产品门槛
+  **20→22**，`-Only` 增加 `I`；缺省三件套切 **`core_v23`**；既有 A–H 判据语义/期望值**一条没动**。
+- **`scripts/build_fw.ps1` / `release.ps1`**：缺省 `-BitTag` 切 `core_v23`；release 的 purpose/evidence
+  映射补 `core_v23`（evidence = 上板记录 §39）。
+- **`.github/workflows/ci.yml`**：`tb_rv_dispatch_prog` 期望 100→**116 pass**。
+- **`tools/`**：`scope_instrument.py` 新增「包络引擎」状态标签（`rv`/`arm`/`bad`/`—`，读 `STAT envrv=`）；
+  `scope_serial.py` 登记 `envrv` 与 task 4；`scope_desktop.py` `APP_VERSION="1.16.0"`；
+  `tools/README.md` 与 `tools/windows/UserGuide.txt` 同步；**PC 1.16.0 本版未再改**（安装包仍有效）。
+  **GUI 自测（不进离线门禁）**：`test_scope_instrument.py` 14/14、`gui_smoke` 108/108、
+  无头驱动 demo 46/46 / board 26/26 / legacy 6/6 / replay 4/4 / replay_saved 2/2；
+  截图 `artifacts/demo/chk_env_engine_{rv,arm,bad}.png`；真板 GUI 联调：首跑 11 ok / 1 fail（唯一红 = NS=233 → 坑 #36，已修），
+  终版 `gui_board_v116.log` **12 ok / 0 fail**（`envrv=rv`）。
+- **文档**：`docs/协议_v1.md`（§2.5-3 `envrv=`、§2.5-7 预览包络 NS∈[128,1024]/k=step、§2.5-20.1 任务字/
+  硬顺序/超时）、`docs/寄存器表_v1.md`（§16.2 / §16.2c `ENV_TASK`（core_v23）、§16.4a、§16.5）、
+  `docs/位流与构建清单.md`（十七颗 + `core_v23` 终版行 + `core_v22` 迭代行 + 三个固件新身份）、
+  `docs/上板记录_v1.md` **§39**（含 §39.4 首跑 14/6 → 修复 → 20/20 + F 3/3 → GUI NS=233 → 22/22 + F 3/3）、
+  `docs/交接_v1.16.0_与_后续计划.md`（新增）、
+  `README` / `docs/README` / `QUICKSTART` / `门禁清单` / `发版检查单` / `结项_最终交付` 同步 v1.16.0。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 位流 `core_v23` | 4,045,691 B，sha256 `3F6AF6E1…09542E`；WNS **1.667** / WHS **0.020**（真实 1.967/0.120）、TNS/THS 0；时序门通过后才写位流；DRC 62 条全 Warning / 0 Error；LUT 38,245 / FF 30,464 / BRAM 76.5 / DSP 15 |
+| 离线门禁 | **47 项 PASS**（TB 17 套；`tb_rv_dispatch_prog` **116 pass**、`tb_rv_task` 7 pass、`tb_deep_trigopen` 9 pass） |
+| 宿主自测 | **591 ok / 0 fail**（实际执行 599；v1.15.0 是 536、fixed core_v22 是 574） |
+| 上板 | 首跑（`core_v22`）**14/6** → 修 ENV `flags.bit0` + 接回回环 → **20/20 + F 3/3** → GUI NS=233 → 扩 NS + `core_v23` → 最终 **`-SkipFrozen` 22/22 + `-Only F` 3/3**（原文 §39.4.6）；默认 30 条整跑未跑 |
+| GUI（不进 gate） | 单测 14/14、`gui_smoke` 108/108、demo 46/46、board 26/26、legacy 6/6、replay 4/4、replay_saved 2/2；真板 GUI 联调 首跑 11 ok / 1 fail（NS=233 → 坑 #36，已修）→ 终版 12 ok / 0 fail |
+
+### 身份（v1.16.0）
+
+| 项 | 值 |
+|---|---|
+| 位流 `core_v23` | 4,045,691 B，sha256 `3F6AF6E17DD17DB073A5F8C025C5C4F25CFD17FA87B81BB537D60F5E9009542E`（2026-12-14 23:10:20 出位流） |
+| 产品固件 | `fw=1.16.0 bit=core_v23 xdc=v1`，ELF sha256 `E0B6EA31B834113C07BE608228116D92B0EF7092B547EAE45D21C3A698682896`（210,668 B，`text 44,932 / data 72 / bss 28,720`；20 条命令；OCM 余 1,456 B（4K 对齐）、`_sd_buf_size` 57,328 B；`reproducible=yes`） |
+| 全量设备固件 | ELF sha256 `CCE8AEBCF1E477F896C98FA13897EBAA9ED2D80261CDDEE8D8BD537B305ED66A`（241,652 B，`text 58,508 / data 72 / bss 39,720`；23 条命令；OCM 余 632 B、`_sd_buf_size` 32,752 B） |
+| 测试固件 | `scope_host_test.exe` 391,680 B，sha256 `1CBD1A6E236271DD7A51AE12239E0AD81AE45017D35031590CCA1F08039023F3`；host **591 ok / 0 fail**（实际执行 599） |
+| PC 上位机 | `APP_VERSION="1.16.0"`；安装包 `EES331-Scope-Setup-1.16.0-x64.exe`（Release 第二附件；**40,777,380 B，sha256 `3ED89571…2284AD78`**；`.sha256` 旁文件在 `dist\`；本版未再改） |
+| 迭代位流 `core_v22` | 4,045,691 B，sha256 `11F2B8DA00C5E9ABAB6403FB48F3D4DEFCF2502316E71412CD4DF32E0D73B902`；WNS 2.060 / WHS 0.027（真实 2.360/0.127）；DRC 62 条全 Warning / 0 Error；LUT 38,252 / FF 30,464 / BRAM 76.5 / DSP 15（首版/迭代，见 §39.4；交付只认 `core_v23`） |
+
+### 未做
+
+- **默认 30 条整跑**（完整 A–I 一次跑完，含 B/C/E 冻结区，需全量设备固件 `-Elf sw\build\v1\scope_v1_full.elf`）：
+  本次只跑 `-SkipFrozen` 22 + `-Only F` 3（与 v1.15.0 同口径）；30 条留待发版前/下次整跑留档。
+- **最终上板原文**：`core_v23` 的 `-SkipFrozen` 22/22、`-Only F` 3/3、I 段 `envrv=` 序列与首验
+  `# VER`/`# STAT` —— 见 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §39.4.6。
+- **主 zip 的 sha256 与大小**：见 Release 页与 `dist\*.sha256`（安装包 1.16.0：
+  40,777,380 B / sha256 `3ED89571…2284AD78`）。
+- **`NS<128` 仍走 ARM**（`env_build` 的"复制"语义；软核不接）；**`NS` 上界仍 1024**；
+  开发构建（`-Host` 或带 `RVZ`/`FEATX`）RVZ/FEATX 优先占 tap、ETS/BODE 扫描期间 **ENV 回落 ARM**；
+  全量固件 4K 对齐余量 **632 B**（产品 1,456 B）；**host exe 非逐字节确定**（PE 时间戳）。
+- PL 流水 min/max、100 MHz 提频（W3）、连续 Rolling、PL 对照等 ——
+  见 [`docs/交接_v1.16.0_与_后续计划.md`](docs/交接_v1.16.0_与_后续计划.md) §5。
+
 ## [v1.15.0] - 2026-12-14
 
 **深存储写使能解耦（`DEEP_FEED`，换位流 `core_v21`）+ 触发前后回看（固件 `REC`/`DEEPWIN` + PC 1.15.0）。**

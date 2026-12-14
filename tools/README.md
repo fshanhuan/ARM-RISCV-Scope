@@ -4,7 +4,16 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 ## Windows 安装版
 
-双击 `dist/EES331-Scope-Setup-1.15.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+双击 `dist/EES331-Scope-Setup-1.16.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+
+v1.16.0 新增：示波器页「包络预览（ENV 1）」旁边加**包络引擎状态**标签，来源是固件 `STAT` 末尾
+新增的 `envrv=<none|arm|rv|bad>`——预览开时 `rv` 显示「包络引擎：RISC-V 软核 · 每帧与 ARM 核对」，
+`arm`/`bad` 分别显示「包络引擎：ARM 回落（软核未生效）」/「包络引擎：ARM 回落（软核核对失败）」，
+`none`、未知取值、老固件没有该字段或关闭预览时显示「包络引擎：—」；连续预览/重新打开预览后补查
+`STAT` 刷新标签（发出即忘、不阻塞；首帧未算完时看到 ENV 帧后自动限流重试），提示条与 `run_status()`
+同步带「包络预览 22 fps · 软核」。
+ENV 帧格式完全不变（128 对、525 B）；`scope_serial.py` 的 STAT 解析/显示容错 `envrv`，老 GUI/CLI
+与老固件（无 `envrv`）照常工作。`APP_VERSION` 升到 1.16.0。
 
 v1.15.0 新增：示波器页「包络预览（ENV 1）」默认开（约 22 fps，包络帧下平均值/RMS/频率显示「—」，
 切频谱/测量前自动发 ENV 0）；深记录页「触发记录」走固件 `REC <n> [t] [w]` 非阻塞武装 →
@@ -310,6 +319,11 @@ CRC16-CCITT-FALSE：`init=0xFFFF, poly=0x1021`，MSB first、不反转、xorout=
 
 解析器两种都能吃（长度全由帧头 `ns` 驱动），**不需要按 `flags.bit0` 切宽度**。
 
+v1.16.0 起预览包络（ENV 1）由片上 RISC-V 软核 task 4 计算、ARM 每帧用参考值核对并在
+不一致/不可用时回落，但 **ENV 帧格式/大小完全不变**（仍 128 对、525 B）；引擎来源只通过
+`STAT` 末尾 `envrv=<none|arm|rv|bad>` 上报——`scope_serial.py` 按名字解析并显示在固件状态栏，
+`scope_instrument.py` 显示在「包络预览」旁的引擎状态标签里。
+
 ### 3.3 触发位置
 
 协议头里没有"触发点在帧内第几个样点"这个字段，界面的 `TRG` 线按 `--trig-pos`
@@ -375,7 +389,8 @@ CAP <seq> <n> v0,v1,...,v{n-1}\n
 `scope_serial.py --selftest` 的关键断言：sim 200 帧全解出、**坏帧 = 0**、
 点数 = `ns*200`、seq 无缺口、CRC 独立复算一致、注入 3 个坏 CRC 被计数且能重同步、
 包络 128 对且 min ≤ max、CSV 行数/表头/元数据、FFT 峰值落在 `fs/64`
-（numpy 缺失时该项 `[SKIP]`，不算失败）。
+（numpy 缺失时该项 `[SKIP]`，不算失败）；STAT 按名字解析含 v1.16 `envrv=`（老行缺字段为
+None、显示行不出现 `envrv=`；未知取值保留原文不崩）。
 
 mailbox 那组断言全部用假 link（**不需要 xsdb、不需要串口**）：没地址时 `send()`
 返回 False 且日志说清怎么补；3 条命令按 FIFO 到达 `link.send()`；回包/失败都

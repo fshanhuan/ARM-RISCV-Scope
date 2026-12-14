@@ -293,6 +293,17 @@ typedef signed long long   s64;
  * ⇒ 从此：**bit1 = 寄存器存在，bit4 = 软核可达**。固件只认 bit4。
  *   core_v15 起 bit4=1（`RTL_CAPS = 0x0000_0F1B`）。 */
 #define RTL_CAP_RV_TASK_OK  0x10U
+/* ★ v1.16.0（core_v22）：`bit5 = ENV_TASK = 0x20` —— 常驻分派器多了一个
+ *   **task 4（0x0004）= 预览包络**：软核从 rv_zip 的冻结 tap 帧（1024 点）算
+ *   128 对 MIN/MAX（结果字 `(max<<16)|min`，12 位码，每 8 点一桶），推进
+ *   rv_zip 结果区（idx28/29/30，len=128），PS 按深包络同一读法读回。
+ *   core_v22 整字 = 0x0000_163F（核号 22 + bit0/1/2/3/4/5）。
+ * ☆ 为什么单独一位而不是"有 bit4 就算会"：bit4 只说"邮箱软核可达"，task 4
+ *   是新加的**功能**；老分派器镜像（core_v21 及以前）有 bit4、没有 task 4，
+ *   拿 bit4 当判据会让每一条 ENV 帧都白等一次 ACK 超时（50 ms/帧），再退回 ARM。
+ *   所以固件启用 ENV 软核路径必须 **bit5 && bit4 && featver==分派器** 三者同时成立；
+ *   任缺其一 ⇒ 老位流/老镜像：**不碰 tap/task**，直接走 ARM 参考。 */
+#define RTL_CAP_ENV_TASK    0x20U
 #define RTL_CAPS_CORE_SHIFT 8
 #define RTL_CAPS_CORE_MASK  0xFFU
 
@@ -330,6 +341,15 @@ typedef signed long long   s64;
  *   task 字 [31:24] 必须为 0（FEATX 没有 k；帧长固定 SCOPE_NS_MAX=1024）。 */
 #define RV_TASK_FEATX     0x0003U
 #define RV_FEATX_ITEMS    10U      /* 结果区里的特征字数（== RV_ITEM_COUNT） */
+/* ★ v1.16.0：预览包络走 task 4（core_v22 / RTL_CAPS.bit5 = RTL_CAP_ENV_TASK）。
+ *   `sw/ps/rv_dispatch_prog.h` 由 sim/gen_rv_dispatch.py 生成时定义 RV_TASK_ENV；
+ *   这里 `#ifndef` 兜底，生成头还没重生成时也能编（值必须与契约一致：0x0004）。
+ *   任务字 = RV_TASK_WORD(RV_TASK_ENV, epoch, 0)（k **必须** 0；k!=0 ⇒ 软核回 ACK err）。
+ *   结果区：128 字 = 1024 点 / 8 点一桶，字 = (max << 16) | min（12 位码，无左对齐），
+ *   与 ARM env_build() 在 n=1024 时（step=8）逐桶相等。 */
+#ifndef RV_TASK_ENV
+#define RV_TASK_ENV       0x0004U
+#endif
 
 #define RV_ACK_TASK_MASK  0x0000FFFFU
 #define RV_ACK_EPOCH_SHIFT 16

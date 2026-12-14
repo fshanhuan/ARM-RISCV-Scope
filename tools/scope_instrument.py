@@ -69,6 +69,49 @@ def parse_rec_state(value):
         return None
     return dict(zip(("armed", "warm", "done", "early", "trig"), numbers))
 
+
+# ---- v1.16.0 包络引擎状态（STAT envrv=<none|arm|rv|bad>）--------------------
+# 固件契约（与固件/软核队友对齐，字段名不许改）：
+#   v1.16.0 起预览包络（ENV 1）由片上 RISC-V 软核 task 4 计算，ARM 每帧用参考值
+#   核对；STAT 行末尾（rec= 之后）追加 `envrv=`：
+#     rv   = 软核算且每帧与 ARM 核对通过；
+#     arm  = ARM 回落（软核未生效：老位流/NS!=1024/任务超时等）；
+#     bad  = 软核结果不一致，已回落 ARM 发参考值；
+#     none = ENV 0 / 未启用。
+#   ENV 帧格式完全不变（128 对、525 B）。老固件没有该字段 -> 一律显示「—」，
+#   不猜状态、不报错；未知取值同样按「—」处理。
+ENV_ENGINE_RV = "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
+ENV_ENGINE_ARM = "包络引擎：ARM 回落（软核未生效）"
+ENV_ENGINE_BAD = "包络引擎：ARM 回落（软核核对失败）"
+ENV_ENGINE_NONE = "包络引擎：—"
+ENV_ENGINE_LABELS = {"rv": ENV_ENGINE_RV, "arm": ENV_ENGINE_ARM, "bad": ENV_ENGINE_BAD}
+ENV_ENGINE_SHORT = {"rv": "软核", "arm": "ARM 回落", "bad": "ARM 回落"}
+ENV_POLL_MIN_S = 0.8       # 已经看到 ENV 帧但 envrv 还是 none 时的 STAT 补查间隔（限流）
+
+
+def parse_envrv(value):
+    """把 STAT 的 envrv 归一成 rv/arm/bad/none；缺失/非字符串/未知值返回 None。"""
+    if not isinstance(value, str):
+        return None
+    token = value.strip().lower()
+    return token if token in ("none", "arm", "rv", "bad") else None
+
+
+def env_engine_text(preview_on, envrv):
+    """包络预览开关旁的引擎标签文案。
+
+    预览关 -> 「—」；预览开但 envrv 是 none/缺失/未知 -> 也显示「—」（不臆造）。
+    """
+    if not preview_on:
+        return ENV_ENGINE_NONE
+    return ENV_ENGINE_LABELS.get(envrv, ENV_ENGINE_NONE)
+
+
+def env_engine_short(envrv):
+    """run_status() 用的短标签：rv -> 软核；arm/bad -> ARM 回落；其余 -> —。"""
+    return ENV_ENGINE_SHORT.get(envrv, "—")
+
+
 # ★ 电压显示不是"做不到"，而是要分清"标称"和"实测校准":
 #   板级事实：XADC 辅助通道（AD11/AD6）量程 0–1 V，12 位码 0..4095
 #   （board/xadc_sampler.sv 与 board/meas_unit.sv 的换算；1 码 = 244.14 µV）。
@@ -484,6 +527,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.rec_trigger = False
             self.rec_stat = None
             self.record_legacy = False
+            self.envrv = None          # v1.16.0：STAT 的 envrv=（None=还没同步/老固件）
+            self.envrv_seen = False    # STAT 里出现过 envrv= 字段（v1.16+ 固件；老固件 False）
+            self.env_poll_at = 0.0     # 上次发出 STAT 补查的时刻（限流用）
             self.record_armed = False
             self.cancel_requested = False
             self.record_state = ""
@@ -700,6 +746,11 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.env_preview.setChecked(self.settings.value("view/env_preview", True, bool))
             self.env_preview.toggled.connect(self.env_preview_toggled)
             toolbar.addWidget(self.env_preview)
+            # v1.16.0：同一行标出预览包络由谁算（STAT envrv=）；老固件/未同步显示「—」。
+            self.env_engine_label = self.label(ENV_ENGINE_NONE, "secondary")
+            self.env_engine_label.setToolTip("包络引擎状态：来自 STAT 的 envrv=（rv/arm/bad/none）；"
+                                             "老固件无该字段或尚未同步时显示「—」。")
+            toolbar.addWidget(self.env_engine_label)
             self.measure_menu = QtWidgets.QMenu(self)
             self.measure_menu.addAction("板端测量", lambda: self.board_measurement("MEAS"))
             self.measure_menu.addAction("板端 FFT", lambda: self.board_measurement("FFT"))
@@ -934,13 +985,46 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.measure_button.setEnabled(idle and controllable and self.board_ready)
 
         # -- P1 包络预览 ------------------------------------------------------
+        def update_env_engine(self):
+            """刷新「包络预览」旁的引擎标签（不弹窗、不阻塞，只改文字/tooltip）。"""
+            label = getattr(self, "env_engine_label", None)
+            if label is None:
+                return
+            preview_on = self.env_preview.isChecked()
+            label.setText(env_engine_text(preview_on, self.envrv))
+            if not preview_on:
+                tip = "包络预览已关闭（ENV 0），包络引擎未启用。"
+            elif self.envrv is None:
+                tip = "STAT 尚未报告 envrv（老固件没有该字段，或还没收到 STAT）；显示「—」。"
+            else:
+                tip = "STAT 报 envrv=%s；ENV 帧格式不变（128 对、525 B）。" % self.envrv
+            label.setToolTip(tip)
+
+        def poll_env_engine(self, force=False):
+            """发出即忘地查一次 STAT，让引擎标签跟上板子实际 envrv；带限流、不阻塞。
+
+            用「发出即忘」而不是 yield Command：补查失败/丢包不影响预览，也绝不会把
+            工作流卡在等待上；回包仍由 handle_event -> sync_settings 更新标签。
+            """
+            now = time.monotonic()
+            if not force and now - self.env_poll_at < ENV_POLL_MIN_S:
+                return False
+            self.env_poll_at = now
+            try:
+                self.send("STAT")
+            except (ValueError, OSError):
+                return False
+            return True
+
         def set_env_preview(self, enabled):
             """用 STAT 的 env= 回填勾选（不触发 toggled，避免回环发命令）。"""
             with QtCore.QSignalBlocker(self.env_preview):
                 self.env_preview.setChecked(bool(enabled))
+            self.update_env_engine()
 
         def env_preview_toggled(self, checked):
             self.settings.setValue("view/env_preview", bool(checked))
+            self.update_env_engine()
             if self.record_state == "cancelled":
                 self.record_state = ""
             if sim:
@@ -960,6 +1044,10 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 if self.trigger_mode.currentData():
                     yield self.trigger_step()
                 yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+            if enabled:
+                # v1.16.0：ENV 1 后补查一次 STAT，让开关旁的引擎标签显示真实 envrv。
+                # 发出即忘（poll_env_engine），补查失败也不阻塞/不打断预览切换。
+                self.poll_env_engine(force=True)
             self.notice.setText("包络预览 · 约 %d fps" % ENV_FPS if enabled
                                 else "已关闭包络预览 · 恢复普通采样帧")
 
@@ -1138,6 +1226,11 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if isinstance(state.get("env"), int):
                 # P1：以板子回读的 env= 为准回填勾选（否则勾选和板子实际状态会分叉）。
                 self.set_env_preview(bool(state["env"]))
+            # v1.16.0：STAT 的 envrv= 决定预览包络由谁算；老固件没有该字段 -> 清成 None
+            # （显示「—」），别把上一条旧状态留着冒充当前状态。
+            self.envrv_seen = "envrv" in state
+            self.envrv = parse_envrv(state.get("envrv"))
+            self.update_env_engine()
             if "rec" in state:
                 parsed = parse_rec_state(state.get("rec"))
                 if parsed is not None:
@@ -1165,6 +1258,15 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if frame is not None:
                 if replay:
                     self.replay_frames.append(frame)
+                if (not replay and frame.get("is_env") and controllable and self.board_ready
+                        and self.workflow is None and self.env_preview.isChecked()
+                        and self.envrv_seen and self.envrv in (None, "none")
+                        and time.monotonic() - self.env_poll_at >= ENV_POLL_MIN_S):
+                    # 已经看到板子发来的 ENV 帧，但最近一次 STAT 还报 envrv=none（典型是
+                    # PROD 后立刻查 STAT 时第一帧还没算完的竞态）-> 限流补查一次 STAT，
+                    # 让真实板上的标签能自动从「—」变成 rv/arm/bad。老固件 envrv_seen=False
+                    # （STAT 从未带该字段），不会反复补查。
+                    self.poll_env_engine()
                 receiving = (self.pending is not None
                              and getattr(self.pending, "reply", "") in ("deep", "deep_env", "deepwin"))
                 if not receiving or self.workflow is None:
@@ -1263,7 +1365,11 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.notice.setText(self.run_status() if self.running else "设置已应用")
 
         def run_status(self):
-            return "等待触发" if self.trigger_mode.currentData() else "正在采集"
+            base = "等待触发" if self.trigger_mode.currentData() else "正在采集"
+            if not self.env_preview.isChecked():
+                return base
+            # v1.16.0：顺带体现预览包络的引擎来源（rv -> 软核；arm/bad -> ARM 回落）。
+            return "%s · 包络预览 %d fps · %s" % (base, ENV_FPS, env_engine_short(self.envrv))
 
         def timing_steps(self):
             base = model.fclk / self.current_period if model.fclk else args.fs
@@ -1354,6 +1460,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 yield self.trigger_step()
             if continuous:
                 yield Command(("PROD", 2 if self.trigger_mode.currentData() else 1))
+                if self.env_preview.isChecked():
+                    # v1.16.0：连续预览启动后查一次 STAT（发出即忘），同步 envrv 标签。
+                    self.poll_env_engine(force=True)
                 self.notice.setText(self.run_status())
             else:
                 self.capture_live = True
@@ -1361,6 +1470,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 yield shot
                 self.capture_live = False
                 yield self.trigger_step()
+                if self.env_preview.isChecked():
+                    # 单帧抓取同样补查一次 STAT（发出即忘），让引擎标签跟板子一致。
+                    self.poll_env_engine(force=True)
                 self.notice.setText("已抓取一帧")
 
         def units(self, channel):

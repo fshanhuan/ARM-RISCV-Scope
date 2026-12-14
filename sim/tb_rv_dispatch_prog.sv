@@ -21,9 +21,10 @@
  * 契约（软核侧实现；固件按同一张表读）
  * -----------------------------------
  *   idx79 RV_TASK（PS 写 / 软核读第二视图）
- *     [15:0]  task id  0x0001 RVZ / 0x0002 深包络 / 0x0000 空闲
+ *     [15:0]  task id  0x0001 RVZ / 0x0002 深包络 / 0x0003 FEATX /
+ *             0x0004 预览包络 ENV（v1.16.0）/ 0x0000 空闲
  *     [23:16] epoch    PS 每次请求 +1（8 位回绕）—— 用来区分"同一任务的两次请求"
- *     [31:24] k = n/1024（1..128，深包络用；RVZ/空闲必须 0）
+ *     [31:24] k = n/1024（1..128，深包络用；RVZ/FEATX/ENV/空闲必须 0）
  *   idx80 RV_ACK（软核写 / PS 读）
  *     [15:0]  认下的 task id        [23:16] 回显 epoch
  *     [24] busy  [25] done  [26] err   [31:27] 恒 0
@@ -49,8 +50,8 @@
  *         重跑一遍 ⇒ 计数变 2。这是比"计数器"更硬的"没重启"证据。
  *  4. **去重 / 重请求**：同 task 同 epoch 重写 ⇒ 不许跑（done 计数、idx29 push、
  *     ACK 全不动）；**同 task 新 epoch ⇒ 必须跑第二遍**（done 计数 +1、push +112）。
- *  5. **不认识的 task / 非法 k**：task=7、深包络 k=0、深包络 k=129、RVZ k=2
- *     ⇒ ACK[26]=1、id/epoch 原样回显、busy=done=0，任何功能体都不跑。
+ *  5. **不认识的 task / 非法 k**：task=7、深包络 k=0、深包络 k=129、RVZ k=2、
+ *     ENV k=1 ⇒ ACK[26]=1、id/epoch 原样回显、busy=done=0，任何功能体都不跑。
  *  6. **切换延迟**：PS 写 idx79 → ACK{task, epoch, busy=1}（认下）≤ 36324 拍
  *     （1 ms @ 36.324 MHz）。★ 同时照实打印"干活耗时"（认下 → done）：RVZ 与
  *     深包络的函数体本身是毫秒量级，所以"id+epoch 对上 && busy=0"对它们**不可能**
@@ -64,6 +65,11 @@
  *     ★ 这行是**统计**，不是判据：判据仍然是上面那条"≤ 1 ms"，75 条一条不少。
  *  7. **n 是运行时值**：深包络 k=3（n=3072）与 k=1（n=1024）各跑一次，分别比对
  *     两套不同的参考桶 ⇒ n 不是被烤进镜像的常量（否则第二次必红）。
+ *  8. **v1.16.0 task 4（ENV 预览包络）**：PS 先 arm idx32，再投 {k=0,epoch=12,task=4}
+ *     ⇒ body_env 读冻结 tap 帧（1024 点 / 8 点每桶）→ 128 字 `(max<<16)|min`
+ *     （12 位码）→ idx29 推 128 字 → idx30=128 发布（res_done=1/tap_busy=0）。
+ *     128 桶逐桶 == TB 独立的 8 点 min/max 参考；同 {task=4,epoch=12} 重写不重跑，
+ *     新 epoch=13 必须再跑一遍；ENV 带 k=1 → err ACK 且不跑任何体。
  *
  * 另外顺手钉住（便宜且有价值）：
  *   · **PS 撞拍 idx79**：PS 视图（rd_idx）钉成 idx37 时，软核读 idx79 必须仍拿到
@@ -104,6 +110,7 @@ module tb_rv_dispatch_prog;
     localparam logic [15:0] TASK_ZIP     = 16'h0001;
     localparam logic [15:0] TASK_DEEP    = 16'h0002;
     localparam logic [15:0] TASK_FEATX   = 16'h0003;    // v1.13.0 / M.3
+    localparam logic [15:0] TASK_ENV     = 16'h0004;    // v1.16.0: preview envelope
 
     // idx80 RV_ACK bits
     localparam logic [31:0] ACK_BUSY = 32'h0100_0000;    // bit24
@@ -682,6 +689,7 @@ module tb_rv_dispatch_prog;
     logic [31:0] ref_zip  [0:N_ZIP_REF-1];
     logic [31:0] ref_g1   [0:BUCKETS-1];     // 深包络 k=1 的参考（单样本桶）
     logic [31:0] res_featx [0:9];            // FEATX 结果区读回的十项（task 3）
+    logic [31:0] ref_env [0:127];            // ENV 128 桶参考（task 4）
     logic [15:0] code_g1;
     integer ref_zip_n;
     logic [31:0] zip_run1 [0:BUCKETS-1];     // 第一次 RVZ 的结果（第三次逐位比）
@@ -706,6 +714,23 @@ module tb_rv_dispatch_prog;
             /* k=1 (n=1024, G=1): 一个桶就是一个样本 ⇒ min=max=code */
             code_g1 = 16'((k * 7) & 32'h0000_0FFF);
             ref_g1[k] = {code_g1, code_g1};
+        end
+        /* v1.16.0：预览包络参考 —— 1024 个左对齐 tap 字 → 128 桶，每桶 8 点，
+         * 结果字 = {max[15:0], min[15:0]}（12 位码）。这是 ARM env_build() 的
+         * g_env[2p]=min / g_env[2p+1]=max 打包后的样子，TB 自己算（不借软核）。 */
+        begin : env_ref_build
+            integer p, q;
+            logic [15:0] v16, mn16, mx16;
+            for (p = 0; p < 128; p = p + 1) begin
+                mn16 = 16'hFFFF;
+                mx16 = 16'h0000;
+                for (q = 0; q < 8; q = q + 1) begin
+                    v16 = tap[p * 8 + q] >> 4;
+                    if (v16 < mn16) mn16 = v16;
+                    if (v16 > mx16) mx16 = v16;
+                end
+                ref_env[p] = {mx16, mn16};
+            end
         end
         for (k = 0; k < N_ZIP_REF; k = k + 1) ref_zip[k] = 32'hxxxx_xxxx;
         $readmemh("sim/zip_ref.hex", ref_zip);
@@ -1139,6 +1164,129 @@ module tb_rv_dispatch_prog;
         plseq_at[5] = u_rv.plseq_r;
 
         /* =====================================================================
+         * ★ v1.16.0：切换 5 —— task=4 {epoch 12, k=0} 预览包络（ENV）
+         * ---------------------------------------------------------------------
+         * body_env（gen_rv_dispatch.build_env_body）读**冻结的 tap 帧**（idx26/27），
+         * 每 8 点一桶（桶 p = 样本 [8p, 8p+7]），共 128 桶；每桶一个结果字
+         * `(max << 16) | min`（12 位码，与深包络结果字同构），idx29 推 128 字，
+         * idx30=128 发布。台子钉：
+         *   · PS 先 arm tap（idx32）再投任务（与 task 3 同款前提）；
+         *   · ACK 顺序 busy → done；
+         *   · 结果区 len=128、res_done=1、发布后 tap_busy=0；
+         *   · 128 桶逐桶 == TB 第三份独立实现（下面的 env_check 块，8 点 min/max）；
+         *   · 只写 1 次 idx28、push 恰好 128 次；
+         *   · 去重（同 {task=4,epoch=12} 重写不跑）与重请求（新 epoch=13 再跑）。
+         * ================================================================== */
+        $display("");
+        $display("---- switch 5: idx79 = {k=0, epoch=12, task=4} (ENV 128 buckets) ----");
+        ps_write(7'd32, 32'h1);                     // PS 武装一帧（真板同款）
+        repeat (2) @(posedge clk);
+        send_task(task_word(TASK_ENV, 8'd12, 8'd0), t0);
+        wait_ack(TASK_ENV, 8'd12, 1'b0, t0, LAT_LIMIT, cyc_ack, ok_ack);
+        check($sformatf("切换5(ENV) 认下: ACK{id=4,epoch=12,busy=1}，%0d 拍 (< 1 ms)", cyc_ack),
+              ok_ack && (cyc_ack <= LAT_LIMIT));
+        wait_ack(TASK_ENV, 8'd12, 1'b1, t0, JOB_LIMIT, cyc_done, ok_done);
+        check("切换5(ENV) 完成: ACK{id=4,epoch=12,done=1,busy=0}", ok_done);
+        $display("       认下 %0d 拍 / 跑完 %0d 拍 (%0.3f ms)；ACK=0x%08x",
+                 cyc_ack, cyc_done, cyc_done * 1000.0 / 36324338.0, u_rv.ack_r);
+        repeat (2) @(posedge clk);                  // 等监视器把 done 事件记账落下来
+        check("ENV 跑完 ACK done 事件 +1", n_done_ev == 32'd7);
+
+        ps_read(7'd30, dat);
+        ps_read(7'd32, dat2);
+        $display("       ENV res_len=%0d  idx32.res_done=%0b  tap_busy=%0b  pub_cnt=%0d  pushes=%0d",
+                 dat, dat2[1], tap_busy, pub_cnt, n_push29);
+        check("ENV 发布 res_len=128 且 idx32.res_done=1（结果区）",
+              (dat == 32'd128) && (dat2[1] === 1'b1));
+        check("ENV 发布后 tap_busy 已清 0（idx30=128 真的被受理）", tap_busy === 1'b0);
+        check("ENV 只写 1 次 idx28（取走这一帧）", n_w28 == 32'd7);
+        check("ENV push 恰好 128 次（1024 点 / 8 点每桶）",
+              n_push29 == push_at[5] + 32'd128);
+
+        begin : env_check
+            integer jj, ebad;
+            logic [15:0] v16, mn16, mx16;
+            logic [31:0] want32;
+            ebad = 0;
+            for (jj = 0; jj < 128; jj = jj + 1) begin
+                mn16 = 16'hFFFF;
+                mx16 = 16'h0000;
+                for (k = 0; k < 8; k = k + 1) begin
+                    v16 = tap[jj * 8 + k] >> 4;
+                    if (v16 < mn16) mn16 = v16;
+                    if (v16 > mx16) mx16 = v16;
+                end
+                want32 = {mx16, mn16};
+                ps_write(7'd28, jj);                // PS 结果区读地址
+                ps_read(7'd29, dat);                // 该桶结果字
+                if (dat !== want32) begin
+                    ebad = ebad + 1;
+                    if (ebad <= 4)
+                        $display("       env[%0d] got %08x want %08x BAD", jj, dat, want32);
+                end
+                if (dat !== ref_env[jj]) ebad = ebad + 1;
+            end
+            $display("       compare 128 ENV buckets vs TB 8-point min/max reference: %0d mismatch",
+                     ebad);
+            check("ENV 128 桶逐桶 == TB 独立 8 点 min/max 参考（12 位码 (max<<16)|min）",
+                  ebad == 0);
+        end
+
+        /* ---- ENV 去重：同 {task=4, epoch=12} 重写 -> 不许跑第二遍 ---- */
+        $display("");
+        $display("---- ENV de-dupe: write the SAME {epoch=12,task=4} again ----");
+        ack_word = u_rv.ack_r;
+        send_task(task_word(TASK_ENV, 8'd12, 8'd0), t0);
+        repeat (60000) @(posedge clk);
+        $display("       ack 0x%08x -> 0x%08x   pushes %0d -> %0d   done_ev %0d",
+                 ack_word, u_rv.ack_r, push_at[5] + 32'd128, n_push29, n_done_ev);
+        check("ENV 去重: 同 {task=4,epoch=12} 重写 -> ACK 字完全不变",
+              u_rv.ack_r === ack_word);
+        check("ENV 去重: 没有第二次 idx29 push",
+              n_push29 == push_at[5] + 32'd128);
+        check("ENV 去重: done 事件数不变", n_done_ev == 32'd7);
+
+        /* ---- ENV 重请求：同 task=4 新 epoch=13 -> 必须再跑一遍 ---- */
+        $display("");
+        $display("---- ENV re-request: SAME task=4 but NEW epoch=13 ----");
+        ps_write(7'd32, 32'h1);                     // 再武装一帧
+        repeat (2) @(posedge clk);
+        send_task(task_word(TASK_ENV, 8'd13, 8'd0), t0);
+        wait_ack(TASK_ENV, 8'd13, 1'b0, t0, LAT_LIMIT, cyc_ack, ok_ack);
+        check($sformatf("ENV 重请求 认下: ACK{id=4,epoch=13,busy=1}，%0d 拍", cyc_ack), ok_ack);
+        wait_ack(TASK_ENV, 8'd13, 1'b1, t0, JOB_LIMIT, cyc_done, ok_done);
+        check("ENV 重请求 完成: ACK{id=4,epoch=13,done=1}", ok_done);
+        repeat (2) @(posedge clk);
+        check("ENV 同 task + 新 epoch 必须重跑（done 事件 +1）", n_done_ev == 32'd8);
+        check("ENV 同 task + 新 epoch 又推 128 字", n_push29 == push_at[5] + 32'd256);
+        check("ENV 重请求只再写 1 次 idx28", n_w28 == 32'd8);
+        begin : env_check2
+            integer jj, ebad2;
+            logic [15:0] v16, mn16, mx16;
+            logic [31:0] want32;
+            ebad2 = 0;
+            for (jj = 0; jj < 128; jj = jj + 1) begin
+                mn16 = 16'hFFFF;
+                mx16 = 16'h0000;
+                for (k = 0; k < 8; k = k + 1) begin
+                    v16 = tap[jj * 8 + k] >> 4;
+                    if (v16 < mn16) mn16 = v16;
+                    if (v16 > mx16) mx16 = v16;
+                end
+                want32 = {mx16, mn16};
+                ps_write(7'd28, jj);
+                ps_read(7'd29, dat);
+                if (dat !== want32) ebad2 = ebad2 + 1;
+                if (dat !== ref_env[jj]) ebad2 = ebad2 + 1;
+            end
+            check("ENV 重请求的 128 桶与第一次逐桶相同（== 参考）", ebad2 == 0);
+        end
+        ps_read(7'd30, dat);
+        check("ENV 重请求的 len 仍是 128", dat == 32'd128);
+        push_at[5] = n_push29;                      // 后面非法请求的"不跑任何体"基线
+        plseq_at[5] = u_rv.plseq_r;
+
+        /* =====================================================================
          * 非法 k / 不认识的 task：err，且不跑任何体
          * ================================================================== */
         $display("");
@@ -1171,6 +1319,16 @@ module tb_rv_dispatch_prog;
         check("RVZ 带 k=2 被拒（RVZ 不需要 n）: err=1、epoch=8",
               ok_ack && (ack_word[23:16] == 8'd8) && (ack_word[26] === 1'b1));
 
+        // ENV 带 k（v1.16.0：task 4 也不带 n）—— 且不跑任何体
+        send_task(task_word(TASK_ENV, 8'd14, 8'd1), t0);
+        wait_err(TASK_ENV, 8'd14, t0, LAT_LIMIT, cyc_ack, ok_ack);
+        ack_word = u_rv.ack_r;
+        $display("       {k=1,epoch=14,task=4} -> ACK=0x%08x", ack_word);
+        check("ENV 带 k=1 被拒（ENV 不需要 n）: id=4, epoch=14, err=1, 不跑 body",
+              ok_ack && (ack_word[15:0] == 16'd4) && (ack_word[23:16] == 8'd14) &&
+              (ack_word[26] === 1'b1) && (ack_word[24] === 1'b0) &&
+              (ack_word[25] === 1'b0));
+
         // 未知 task
         send_task({8'h0, 8'd9, 16'h0007}, t0);      // {k=0, epoch=9, task=7}
         wait_err(16'h0007, 8'd9, t0, LAT_LIMIT, cyc_ack, ok_ack);
@@ -1182,10 +1340,10 @@ module tb_rv_dispatch_prog;
               (ack_word[25] === 1'b0));
 
         repeat (20000) @(posedge clk);
-        check("四次非法请求都没有跑任何功能体（push/w28/dp_done/pub 全不动）",
-              (n_push29 == push_at[5]) && (n_w28 == 32'd6) &&
-              (n_dp_done == 32'd2) && (pub_cnt == 8'd4));
-        check("四次非法请求没有产生 done 事件", n_done_ev == 32'd6);
+        check("五次非法请求都没有跑任何功能体（push/w28/dp_done/pub 全不动）",
+              (n_push29 == push_at[5]) && (n_w28 == 32'd8) &&
+              (n_dp_done == 32'd2) && (pub_cnt == 8'd6));
+        check("五次非法请求没有产生 done 事件", n_done_ev == 32'd8);
 
         /* ---- 空闲 task=0 ---- */
         $display("       idle task=0 ...");
@@ -1244,12 +1402,13 @@ module tb_rv_dispatch_prog;
          * 口径见上面 `tw_armed/lat_*` 的注释：每个"认下"事件 = 写 idx79 →
          * ACK 首条 busy/done。均值按整数除（总和/个数，向下取整）。
          * µs = 拍数 × 1e6 / 36.326e6（= 拍数 / 36.326），保留到 0.01 µs。
-         * ★ 本台子全程 6 次"认下"（RVZ x3 + 重请求 RVZ + 深包络 k=1 + FEATX，都是一次
-         *   PS 写 idx79 后软核的 busy=1 响应）：前 4 个正好就是本文件里 4 条
-         *   "…认下"判据打印的 40/42/41/37 拍（口径同源，可以逐条对上），第 5 个
-         *   （深包络 k=1，紧跟在上一个 body 之后发）实测 49 拍 —— 旧的"只报
-         *   单点"写法看不到这个尾巴，而它才是分派器轮询周期的真实抖动上限。
-         * ★ 这不是判据：原来那 75 条一条没动，这行只是把抖动区间照实报出来。 */
+         * ★ 本台子全程 8 次"认下"（RVZ x3 + 重请求 RVZ + 深包络 k=1 + FEATX +
+         *   ENV x2，都是一次 PS 写 idx79 后软核的 busy=1 响应）：前 4 个正好就是
+         *   本文件里 4 条 "…认下"判据打印的 40/42/41/37 拍（口径同源，可以逐条
+         *   对上），第 5 个（深包络 k=1，紧跟在上一个 body 之后发）实测 49 拍 ——
+         *   旧的"只报单点"写法看不到这个尾巴，而它才是分派器轮询周期的真实抖动上限。
+         * ★ 这不是判据：原有判据一条没动（v1.16.0 只新增 task 4 的判据），这行只是
+         *   把抖动区间照实报出来。 */
         lat_mean = (lat_n > 0) ? (lat_sum / lat_n) : 0;
         $display("# LAT ack: n=%0d min=%0d mean=%0d max=%0d (cycles)  @ 36.326 MHz => min=%0.2f us mean=%0.2f us max=%0.2f us",
                  lat_n, lat_min, lat_mean, lat_max,
@@ -1265,7 +1424,8 @@ module tb_rv_dispatch_prog;
         check("★ ACK[31:27] 全程恒 0", ack_resv_bad == 32'd0);
         check("整个测试里 CPU 读了 idx79 很多次（分派器真的在转）",
               n_poll79 > 32'd10000);
-        check("跑完的 done 事件总数 = 6（RVZ x3 + 深包络 x2 + FEATX x1）", n_done_ev == 32'd6);
+        check("跑完的 done 事件总数 = 8（RVZ x3 + 深包络 x2 + FEATX x1 + ENV x2）",
+              n_done_ev == 32'd8);
 
         $display("");
         $display("== RESULT: %0d pass / %0d fail ==", pass_cnt, fail_cnt);

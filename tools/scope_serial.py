@@ -10,7 +10,7 @@
   * 命令经可插拔 transport 发出：默认 dry-run 只打印，接串口/邮箱换一个实现即可。
 
 数据/固件对齐（v0.2.0）：
-  * `STAT` 尾部追加的 duty/gap/alm/almn/pst/cnt64h/cnt64l/blk/rv/plseq/featver
+  * `STAT` 尾部追加的 duty/gap/alm/almn/pst/cnt64h/cnt64l/blk/rv/plseq/featver/rec/envrv
     **按名字**解析（parse_stat()），未知尾字段（如 urx/urxe/urxr）保留不报错，
     只有 v1 字段的老行也照吃不崩；
   * 波形面板画的是真帧（0..3176 码的三角波），Y 量程/偏移从这一帧的数据自适应，
@@ -901,8 +901,10 @@ STAT_V1_FIELDS = ("fclk", "fshw", "fs", "rate", "ns", "ch", "trg", "lvl", "cnt",
                   "ovf", "run", "env", "fmt", "dbg")
 # v0.2.0 在行尾追加的字段（只追加、老字段顺序不变）。
 # v1.15.0 再追加 rec=<armed>/<warm>/<done>/<early>/<trig>（触发记录状态）。
+# v1.16.0 再追加 envrv=<none|arm|rv|bad>（预览包络引擎来源）；老固件没这个字段，
+# 按名字解析时就是 None，显示行里也不出现 envrv=（不臆造）。
 STAT_V2_FIELDS = ("duty", "gap", "alm", "almn", "pst", "cnt64h", "cnt64l",
-                  "blk", "rv", "plseq", "featver", "rec")
+                  "blk", "rv", "plseq", "featver", "rec", "envrv")
 STAT_ALL_FIELDS = STAT_V1_FIELDS + STAT_V2_FIELDS
 STAT_ALL_SET = frozenset(STAT_ALL_FIELDS)
 
@@ -1009,6 +1011,9 @@ def stat_v2_line(stat, plseq_delta=None):
     if stat.get("rec") is not None:
         # v1.15.0：触发记录状态 armed/warm/done/early/trig，按原文显示（复合值不是数）。
         parts.append("rec=%s" % stat["rec"])
+    if stat.get("envrv") is not None:
+        # v1.16.0：预览包络引擎来源 none/arm/rv/bad，按原文显示；老行没这个字段就不显示。
+        parts.append("envrv=%s" % stat["envrv"])
     for name in sorted(stat.get("unknown") or {}):
         parts.append("+%s=%s" % (name, stat["unknown"][name]))
     line = " ".join(parts)
@@ -1959,6 +1964,22 @@ def selftest(args=None):
     check("只有 v1 字段时显示行每个 v2 值都是 '—'",
           stat_v2_line(st_v1).count("—") >= 7 and "(v1 STAT" in stat_v2_line(st_v1),
           stat_v2_line(st_v1))
+
+    # v1.16.0：STAT 末尾追加 envrv=<none|arm|rv|bad>（预览包络引擎来源）。
+    # 老固件没这个字段 -> None 且显示行不出现 envrv=；未知取值按原文保留不崩。
+    v116_line = (v2_line + " rec=1/0/0/0/3072 envrv=rv")
+    st116 = parse_stat(v116_line)
+    check("v1.16 envrv 按名字解析、rec= 与 envrv= 都显示在 STAT 行",
+          st116["envrv"] == "rv" and st116["rec"] == "1/0/0/0/3072"
+          and "rec=1/0/0/0/3072 envrv=rv" in stat_v2_line(st116),
+          stat_v2_line(st116))
+    check("老 STAT 无 envrv：解析为 None 且显示行不出现 envrv=",
+          st["envrv"] is None and "envrv=" not in stat_v2_line(st),
+          stat_v2_line(st))
+    st_unknown = parse_stat(v2_line + " envrv=weird")
+    check("envrv 未知取值保留原文（不崩、不猜成已知状态）",
+          st_unknown["envrv"] == "weird" and "envrv=weird" in stat_v2_line(st_unknown),
+          stat_v2_line(st_unknown))
 
     m_pl = ScopeModel(fs=FS_HW)
     deltas = []

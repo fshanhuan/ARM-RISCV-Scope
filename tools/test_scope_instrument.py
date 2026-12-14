@@ -24,7 +24,7 @@ import scope_serial as scope
 class Device(scope.Transport):
     baud = 115200
 
-    def __init__(self, fw="1.13.0", rec_available=None):
+    def __init__(self, fw="1.13.0", rec_available=None, envrv=None):
         self.buffer = bytearray()
         self.commands = []
         self.n = 256
@@ -52,6 +52,12 @@ class Device(scope.Transport):
         self.corrupt_window = False
         self.deepwin_calls = []
         self.deepwin_start_seq = 0x400
+        # v1.16.0 预览包络引擎来源（STAT 末尾 envrv=）：
+        # None=自动（ENV 0 -> none，ENV 1 -> rv）；可显式设 "arm"/"bad"/未知值，
+        # 模拟软核未生效/核对失败/固件多报的未知 token。
+        self.envrv = envrv
+        self.env_frames = 0        # 已发出的 ENV 帧数
+        self.envrv_lag = False     # True=模拟「ENV 1 后第一帧还没算完，STAT 仍报 none」
 
     def text(self, text):
         self.buffer.extend((text + "\n").encode("ascii"))
@@ -61,6 +67,8 @@ class Device(scope.Transport):
         self.buffer.extend(protocol.encode_frame(values, seq=self.seq, ch=self.ch,
                                                  flags=flags, encoding=encoding))
         self.seq += 1
+        if flags & protocol.FLAG_ENV:
+            self.env_frames += 1
 
     def frozen_samples(self):
         """DEEPWIN 的可预测 12 位模式（固件 fn_deepwin 已归一化，帧里就是 0..4095）。"""
@@ -72,6 +80,17 @@ class Device(scope.Transport):
         if instrument.fw_version(self.fw) >= (instrument.FW_REC_MAJOR, instrument.FW_REC_MINOR):
             line += " rec=%d/%d/%d/%d/%d" % (self.rec["armed"], self.rec["warm"],
                                              self.rec["done"], self.rec["early"], self.rec["trig"])
+        # v1.16.0 起 STAT 末尾追加 envrv=（老固件 1.13/1.15 没有该字段）。
+        if instrument.fw_version(self.fw) >= (1, 16):
+            token = self.envrv
+            if token is None:
+                if not self.env:
+                    token = "none"
+                elif self.envrv_lag and self.env_frames == 0:
+                    token = "none"      # 模拟：ENV 1 后第一帧还没算完，STAT 仍报 none
+                else:
+                    token = "rv"
+            line += f" envrv={token}"
         return line
 
     def deep_env(self, samples):
@@ -90,7 +109,9 @@ class Device(scope.Transport):
     def send(self, cmd, *args):
         self.commands.append((cmd, *args))
         if cmd == "VER":
-            self.text(f"# VER fw={self.fw} bit=core_v21")
+            # v1.16.0 固件配 core_v22（ENV_TASK 能力位）；老固件仍报 core_v21。
+            bit = "core_v22" if instrument.fw_version(self.fw) >= (1, 16) else "core_v21"
+            self.text(f"# VER fw={self.fw} bit={bit}")
         elif cmd == "PLCHK":
             self.text("# PLCHK id=0x53434F50 ok=1")
         elif cmd == "STAT":
@@ -214,6 +235,27 @@ class Device(scope.Transport):
 
 
 class InstrumentTests(unittest.TestCase):
+    def test_env_engine_helpers(self):
+        """envrv 归一/文案：缺失、未知、非字符串、预览关都不崩且显示「—」。"""
+        self.assertEqual(instrument.parse_envrv("rv"), "rv")
+        self.assertEqual(instrument.parse_envrv(" RV "), "rv")
+        self.assertEqual(instrument.parse_envrv("none"), "none")
+        for bad in (None, 1, 0.5, "bogus", ""):
+            self.assertIsNone(instrument.parse_envrv(bad), repr(bad))
+        self.assertEqual(instrument.env_engine_text(True, "rv"),
+                         "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
+        self.assertEqual(instrument.env_engine_text(True, "arm"),
+                         "包络引擎：ARM 回落（软核未生效）")
+        self.assertEqual(instrument.env_engine_text(True, "bad"),
+                         "包络引擎：ARM 回落（软核核对失败）")
+        for value in ("none", None, "bogus"):
+            self.assertEqual(instrument.env_engine_text(True, value), "包络引擎：—", repr(value))
+        self.assertEqual(instrument.env_engine_text(False, "rv"), "包络引擎：—")
+        self.assertEqual(instrument.env_engine_short("rv"), "软核")
+        self.assertEqual(instrument.env_engine_short("arm"), "ARM 回落")
+        self.assertEqual(instrument.env_engine_short("bad"), "ARM 回落")
+        self.assertEqual(instrument.env_engine_short(None), "—")
+
     def test_frequency(self):
         sine = [round(2048 + 19 * math.sin(2 * math.pi * i / 115)) for i in range(850)]
         self.assertAlmostEqual(instrument.estimate_frequency(sine, 115000), 1000, places=0)
@@ -444,6 +486,134 @@ class InstrumentTests(unittest.TestCase):
             while win.env_preview.isChecked() and time.monotonic() < end:
                 yield
             self.assertFalse(win.env_preview.isChecked())
+
+        self.drive(scope.parse_args([]), scenario, board)
+        self.assertTrue(board.closed)
+
+    def test_env_engine_rv_arm_bad(self):
+        """v1.16.0：STAT envrv= 驱动「包络预览」旁的引擎标签（rv/arm/bad/unknown/ENV 0）。"""
+        board = Device(fw="1.16.0")
+
+        def scenario(win):
+            def stat():
+                win.command_text.setText("STAT")
+                win.manual_command()
+
+            while not win.board_ready:
+                yield
+            # 连接时 STAT 是 env=0/envrv=none；预览按默认开补发了 ENV 1，但标签只认
+            # STAT 回读：还没收到新 envrv 时显示「—」，不臆造「软核」。
+            self.assertTrue(win.env_preview.isChecked())
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            win.run_button.click()
+            while win.workflow:
+                yield
+            end = time.monotonic() + 5
+            while (win.env_engine_label.text() != "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
+            self.assertIn("包络预览 22 fps · 软核", win.run_status())
+            self.assertIn("envrv=rv", win.log.toPlainText())   # 日志保留 STAT 原文
+
+            # arm：软核未生效（老位流/任务超时等），ARM 回落。
+            board.envrv = "arm"
+            stat()
+            end = time.monotonic() + 5
+            while (win.env_engine_label.text() != "包络引擎：ARM 回落（软核未生效）"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：ARM 回落（软核未生效）")
+            self.assertIn("ARM 回落", win.run_status())
+
+            # bad：软核结果与参考不一致，已回落 ARM；文案必须能和 arm 区分。
+            board.envrv = "bad"
+            stat()
+            end = time.monotonic() + 5
+            while (win.env_engine_label.text() != "包络引擎：ARM 回落（软核核对失败）"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：ARM 回落（软核核对失败）")
+            self.assertIn("envrv=bad", win.log.toPlainText())
+
+            # 未知 token / 坏值：不崩、不猜，按「—」。
+            board.envrv = "weird"
+            stat()
+            end = time.monotonic() + 5
+            while win.env_engine_label.text() != "包络引擎：—" and time.monotonic() < end:
+                yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+
+            # ENV 0：STAT env=0/envrv=none，勾选被回填为关，标签「—」。
+            board.envrv = None
+            board.env = 0
+            stat()
+            end = time.monotonic() + 5
+            while win.env_preview.isChecked() and time.monotonic() < end:
+                yield
+            self.assertFalse(win.env_preview.isChecked())
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            self.assertNotIn("包络预览", win.run_status())
+
+            # 重新打开预览：ENV 1 后补查 STAT，标签自动回到 rv 文案。
+            board.env = 1
+            win.env_preview.setChecked(True)
+            while win.workflow:
+                yield
+            end = time.monotonic() + 5
+            while (win.env_engine_label.text() != "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
+
+        self.drive(scope.parse_args([]), scenario, board)
+        self.assertTrue(board.closed)
+
+    def test_env_engine_missing_field(self):
+        """老固件（fw=1.15 / STAT 无 envrv）：不崩、不臆造，标签保持「—」。"""
+        board = Device(fw="1.15.0")
+        self.assertNotIn("envrv=", board.stat_line())
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertTrue(win.env_preview.isChecked())
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            win.run_button.click()
+            while win.workflow:
+                yield
+            end = time.monotonic() + 5
+            while win.frame is None and time.monotonic() < end:
+                yield
+            self.assertTrue(win.frame is not None and win.frame.get("is_env"))
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            self.assertIn("包络预览 22 fps · —", win.run_status())
+            self.assertNotIn("envrv=", win.log.toPlainText())
+
+        self.drive(scope.parse_args([]), scenario, board)
+        self.assertTrue(board.closed)
+
+    def test_env_engine_retries_after_first_env_frame(self):
+        """真实板竞态：PROD 后立刻查 STAT 可能还是 envrv=none；看到 ENV 帧后限流补查 → rv。"""
+        board = Device(fw="1.16.0")
+        board.envrv_lag = True
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            win.run_button.click()
+            while win.workflow:
+                yield
+            # 第一帧还没算完：STAT 仍报 none -> 标签先保持「—」，不提前吹成「软核」。
+            yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            # 看到 ENV 帧后，限流补查 STAT；固件此时报 rv -> 标签自动更新。
+            end = time.monotonic() + 4
+            while (win.env_engine_label.text() != "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
+            self.assertGreater(board.env_frames, 0)
 
         self.drive(scope.parse_args([]), scenario, board)
         self.assertTrue(board.closed)

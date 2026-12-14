@@ -30,7 +30,8 @@
  *     软核写 idx55（既有白名单项）仍然有效 ⇒ 新加的一条没有把老表顶掉；
  *   E 既有窗口不受影响：软核写 idx26/idx31（rv_zip）与 idx16/idx19（rv_deep）
  *     照旧生效，并且在 PS 撞拍时它们的第二视图也照旧给对值；
- *   F idx81 RTL_CAPS 的 bit1 = 1（T2 提交时整字 = 0x0000_0D03；core_v21 = 0x0000_151F）。
+ *   F idx81 RTL_CAPS 的 bit1 = 1（T2 提交时整字 = 0x0000_0D03；
+ *     core_v21 = 0x0000_151F；core_v22 = 0x0000_163F：核号 22 + bit5 ENV_TASK）。
  *   G（T4）软核读 idx≥64 白名单：64/65/70/81 读得到（跟着 PS 写走、撞拍也对），
  *     72/82/127 恒 0（**不是**邻居寄存器的值）；bit3=1、bit2=0（R14 未做）。
  *
@@ -438,12 +439,14 @@ module tb_rv_task;
         $display("---- F: idx81 RTL_CAPS bit1 = RV_TASK mailbox supported ----");
 
         ps_read(7'd81, rdv);
-        $display("       (idx81 read = 0x%08x; T2 提交时 = 0x0000_0D03、T4 起 = 0x0000_0D0B、core_v21 = 0x0000_151F)", rdv);
+        $display("       (idx81 read = 0x%08x; T2 提交时 = 0x0000_0D03、T4 起 = 0x0000_0D0B、core_v21 = 0x0000_151F、core_v22 = 0x0000_163F)", rdv);
         chk("F bit0 (deep trigopen)", (rdv >> 0) & 1, 1);
         chk("F bit1 (RV task mailbox)", (rdv >> 1) & 1, 1);
-        /* ★ core_v21：核心号 20→21（bit2 = DEEP_FEED 同时置 1）。 */
-        chk("F core number [15:8]", (rdv >> 8) & 32'hFF, 21);
+        /* ★ core_v21：核心号 20→21（bit2 = DEEP_FEED 同时置 1）；
+         *   ★ core_v22：核心号 21→22，首次置 bit5 = ENV_TASK（task 4 预览包络）。 */
+        chk("F core number [15:8]", (rdv >> 8) & 32'hFF, 22);
         chk("F bit2 (DEEP_FEED)", (rdv >> 2) & 1, 1);
+        chk("F bit5 (ENV_TASK, task 4 preview envelope)", (rdv >> 5) & 1, 1);
 
         case_done("F RTL_CAPS bit1 set");
     endtask
@@ -475,14 +478,18 @@ module tb_rv_task;
         chk("G idx70 DEEP_ST via CPU view", rdv, 32'h0007_0018);
 
         /* idx81 RTL_CAPS：T4 起 bit3 也置 1；core_v14 把 core 号从 13 升到 14
-         * （core_v21 现在是 21 = 0x0000_151F：核心号 20→21 + bit2 = DEEP_FEED） */
+         * （core_v21 是 21 = 0x0000_151F；core_v22 现在是 22 = 0x0000_163F：
+         *   核心号 21→22 + bit5 = ENV_TASK，低 5 位与 bit4 不变） */
         cpu_read(7'd81, rdv);
-        $display("       (idx81 via CPU view = 0x%08x; core_v21 整字 = 0x0000_151F)", rdv);
-        chk("G idx81 RTL_CAPS via CPU view", rdv, 32'h0000_151F);
+        $display("       (idx81 via CPU view = 0x%08x; core_v22 整字 = 0x0000_163F)", rdv);
+        chk("G idx81 RTL_CAPS via CPU view", rdv, 32'h0000_163F);
         chk("G bit3 = CPU read port extended", (rdv >> 3) & 1, 1);
         /* ★ core_v21：bit2 从"IROM R14（一直没做、恒 0）"改给 DEEP_FEED（深存储写使能解耦）。
          *   固件按 0x4 探这一位，位号是固件侧定死的。 */
         chk("G bit2 = 1 (DEEP_FEED, core_v21)", (rdv >> 2) & 1, 1);
+        /* ★ core_v22：bit5 首次使用 = ENV_TASK（固件按 0x20 探；掩码低位必须仍有 bit4）。 */
+        chk("G bit5 = 1 (ENV_TASK, core_v22)", (rdv >> 5) & 1, 1);
+        chk("G bit4 = 1 (mailbox CPU-reachable, core_v15)", (rdv >> 4) & 1, 1);
 
         /* 不在表里的 idx≥64：恒 0，且**不是**邻居的值 */
         ps_read(7'd72, rdv);

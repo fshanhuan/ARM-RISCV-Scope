@@ -37,7 +37,6 @@ DEEPWIN_MAX = 8192
 DEEPWIN_CACHE = 8
 STAT_POLL_S = 0.2          # 轮询 STAT 的节奏：200 ms（界面不阻塞）
 WINDOW_DEBOUNCE_MS = 100   # 视口取窗防抖：连续拖动只取最后一次
-ENV_FPS = 22
 STAT_POLL_LIMIT = 3000     # 最多等 ~10 分钟，超时才报超时
 FW_REC_MAJOR = 1
 FW_REC_MINOR = 15
@@ -408,7 +407,9 @@ class DeepRecord:
         (folder / "view.json").write_text(json.dumps(
             {"start": first, "len": last - first, "layer": layer_text,
              "samples": len(rows), "sampling_rate": self.fs,
-             "trigger_index": self.trigger_index}, ensure_ascii=False, indent=2),
+             "trigger_index": self.trigger_index,
+             **{k: self.settings[k] for k in ("trigger_run_s", "trigger_window_s", "trigger_clock")
+                if k in self.settings}}, ensure_ascii=False, indent=2),
             encoding="utf-8")
 
 
@@ -452,14 +453,20 @@ def build_window(frames, trailer, start, length):
 STYLE = """
 QMainWindow, QDialog, QWidget#instrument { background: #101824; color: #e9f1fa; }
 QLabel { color: #e9f1fa; }
-QLabel#product { font-size: 24px; font-weight: 700; }
+QLabel#product { color: #64e6d2; font-size: 22px; font-weight: 700; }
 QLabel#section { color: #a4bbd0; font-weight: 600; }
-QLabel#reading { color: #eaf6ff; font-size: 16px; font-weight: 600; }
+QLabel#reading { color: #ffda7e; font-size: 20px; font-weight: 600; }
+QLabel#state { color: #69edcf; background: #123737; padding: 4px 12px; border-radius: 4px; }
+QLabel#meter { color: #a6c4df; font-size: 13px; }
+QPushButton:checked { background: #185155; border-color: #52dcc6; }
+QSlider::groove:horizontal { height: 4px; background: #35485c; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #50cdbc; }
+QSlider::handle:horizontal { width: 12px; margin: -4px 0; border-radius: 6px; background: #8df1dc; }
 QLabel#secondary { color: #9bb0c5; }
 QWidget#panel, QFrame#toolbar { background: #192638; border-radius: 8px; }
 QPushButton, QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
     color: #e9f1fa; background: #24354b; border: 1px solid #3b526b;
-    border-radius: 5px; min-height: 27px; padding: 3px 8px;
+    border-radius: 5px; min-height: 24px; padding: 3px 8px;
 }
 QPushButton:hover, QComboBox:hover { background: #324861; }
 QPushButton:focus, QComboBox:focus, QSpinBox:focus, QLineEdit:focus { border-color: #60dce7; }
@@ -501,13 +508,18 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
     controllable = not isinstance(transport, scope.DryRunTransport)
     read_only = not (controllable or sim or replay)
 
-    class Instrument(QtWidgets.QMainWindow):
+    from scope_view import view_classes
+    ScopeView, ScopeBox = view_classes(pg, QtCore, QtGui, QtWidgets)
+
+    class Instrument(ScopeView, QtWidgets.QMainWindow):
         def __init__(self):
             super().__init__()
             self.setWindowTitle("EES-331 示波器" + (" · 模拟演示" if sim else ""))
             self.setStyleSheet(STYLE)
-            self.resize(1240, 780)
-            self.settings = QtCore.QSettings("EES331", "Scope")
+            self.resize(1320, 840)
+            self.stream_model, self.is_demo, self.is_file = model, sim, replay
+            self.paint_pending = False
+            self.settings = QtCore.QSettings("EES331", getattr(args, "settings_name", "Scope"))
             self.version = {}
             self.board_ready = sim
             self.probed = False
@@ -655,7 +667,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 plot.getAxis("left").enableAutoSIPrefix(False)
 
         def plot(self, name, ylabel="幅度 (LSB)", xlabel="时间 (s)"):
-            plot = pg.PlotWidget(background="#0b1420")
+            box = ScopeBox() if name == "waveform" else None
+            plot = pg.PlotWidget(background="#080f18", viewBox=box)
             plot.setObjectName(name)
             plot.showGrid(x=True, y=True, alpha=.23)
             plot.setLabel("left", ylabel)
@@ -673,8 +686,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             panel = QtWidgets.QWidget()
             panel.setObjectName("panel")
             layout = QtWidgets.QVBoxLayout(panel)
-            layout.setContentsMargins(16, 15, 16, 15)
-            layout.setSpacing(9)
+            layout.setContentsMargins(13, 9, 13, 9)
+            layout.setSpacing(6)
             return panel, layout
 
         def form_row(self, form, name, widget):
@@ -686,10 +699,16 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             central = QtWidgets.QWidget()
             central.setObjectName("instrument")
             root = QtWidgets.QVBoxLayout(central)
-            root.setContentsMargins(20, 15, 20, 15)
+            root.setContentsMargins(15, 10, 15, 10)
             root.setSpacing(11)
             header = QtWidgets.QHBoxLayout()
-            header.addWidget(self.label("EES-331 示波器", "product"))
+            header.addWidget(self.label("EES-331", "product"))
+            header.addWidget(self.label("数字示波器    /    SCOPE", "section"))
+            self.clock_label = self.label("运行 0.0 s", "section")
+            header.addWidget(self.clock_label)
+            self.clock_label.setToolTip("本次会话从首次运行或记录开始计时，包含暂停。切换数据源后重新计时。")
+            self.run_state = self.label("待机", "state")
+            header.addWidget(self.run_state)
             header.addStretch()
             self.connection_label = self.label("模拟信号" if sim else "抓包回放" if replay
                                                else "只读连接" if read_only else "等待板卡响应")
@@ -721,7 +740,14 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                                      else "等待板卡发送波形" if read_only else "连接后可开始采集")
             self.notice.setWordWrap(True)
             root.addWidget(self.notice)
+            footer = QtWidgets.QHBoxLayout()
+            self.meter = self.label("正在统计帧率…", "meter")
+            self.meter.setToolTip("近一秒有效帧与新波形绘制次数。通信计数包含深记录，序号跳变统计不连续事件。")
+            footer.addWidget(self.meter, 1)
+            footer.addWidget(self.env_engine_label)
+            root.addLayout(footer)
             self.setCentralWidget(central)
+            self.resize(self.size().boundedTo(self.screen().availableGeometry().size() - QtCore.QSize(20, 50)))
 
         def make_scope_page(self):
             page = QtWidgets.QWidget()
@@ -729,7 +755,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             toolbar = QtWidgets.QHBoxLayout()
             self.run_button = self.button("运行", self.toggle_run, toolbar, primary=True)
             self.frame_button = self.button("抓取一帧", self.capture_frame, toolbar)
-            self.button("自动缩放", self.autoscale, toolbar)
+            self.auto_button = self.button("自动缩放", self.autoscale, toolbar)
             self.cursor_button = self.button("游标", self.toggle_cursors, toolbar)
             self.cursor_button.setCheckable(True)
             self.fft_button = self.button("频谱", self.toggle_fft, toolbar)
@@ -740,8 +766,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             toolbar.addWidget(self.sync_display)
             # P1：板端包络预览（ENV 1）。默认开：预览帧率约 22 fps，省 USB 带宽；
             # 代价是只有桶级 min/max，平均值/RMS/频率这类逐点统计显示「—」。
-            self.env_preview = QtWidgets.QCheckBox("包络预览（ENV 1）")
-            self.env_preview.setToolTip("板端按桶计算最小值/最大值，约 22 fps。"
+            self.env_preview = QtWidgets.QCheckBox("包络预览")
+            self.env_preview.setToolTip("板端按桶计算最小值/最大值，帧率见底栏。"
                                         "包络帧下平均值/RMS/频率显示「—」；切频谱/测量前会自动发 ENV 0。")
             self.env_preview.setChecked(self.settings.value("view/env_preview", True, bool))
             self.env_preview.toggled.connect(self.env_preview_toggled)
@@ -750,7 +776,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.env_engine_label = self.label(ENV_ENGINE_NONE, "secondary")
             self.env_engine_label.setToolTip("包络引擎状态：来自 STAT 的 envrv=（rv/arm/bad/none）；"
                                              "老固件无该字段或尚未同步时显示「—」。")
-            toolbar.addWidget(self.env_engine_label)
+            self.env_engine_label.setObjectName("section")
             self.measure_menu = QtWidgets.QMenu(self)
             self.measure_menu.addAction("板端测量", lambda: self.board_measurement("MEAS"))
             self.measure_menu.addAction("板端 FFT", lambda: self.board_measurement("FFT"))
@@ -763,10 +789,11 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             body = QtWidgets.QHBoxLayout()
             graphs = QtWidgets.QVBoxLayout()
             self.wave = self.plot("waveform")
+            self.wave.setAntialiasing(True)
             self.wave.getAxis("bottom").setTickSpacing(.0002, .00004)
-            self.curve = self.wave.plot(pen=pg.mkPen("#62dce7", width=1.7))
-            self.wave_min = self.wave.plot(pen=pg.mkPen("#62dce7", width=1.1))
-            self.wave_fill = pg.FillBetweenItem(self.wave_min, self.curve, (98, 220, 231, 55))
+            self.curve = self.wave.plot(pen=pg.mkPen("#ffcf59", width=1.7))
+            self.wave_min = self.wave.plot(pen=pg.mkPen("#ffcf59", width=1.1))
+            self.wave_fill = pg.FillBetweenItem(self.wave_min, self.curve, (255, 207, 89, 46))
             self.wave.addItem(self.wave_fill)
             self.trigger_line = pg.InfiniteLine(angle=0, movable=True, pen=pg.mkPen("#ffbe74", width=1.2))
             self.trigger_line.sigPositionChangeFinished.connect(self.drag_level)
@@ -780,7 +807,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.cursors.append(line)
             self.wave.setXRange(0, self.frame_timebase * DIVISIONS, padding=0)
             self.wave.setYRange(0, 4095, padding=0)
-            graphs.addWidget(self.wave, 4)
+            self.init_view(graphs)
             self.spectrum = self.plot("spectrum", "幅度 (LSB)", "频率 (Hz)")
             self.fft_curve = self.spectrum.plot(pen=pg.mkPen("#b0a7ff", width=1.5))
             self.spectrum.hide()
@@ -790,7 +817,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             graphs.addWidget(self.cursor_label)
             body.addLayout(graphs, 1)
             panel, side = self.panel()
-            panel.setFixedWidth(243)
+            panel.setFixedWidth(251)
+            side.addWidget(self.label("采集与触发", "section"))
             form = QtWidgets.QFormLayout()
             form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
             self.channel = self.combo([(f"CH {c}", c) for c in range(3)], args.ch)
@@ -804,7 +832,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.timebase.currentIndexChanged.connect(self.apply_timebase)
             self.form_row(form, "时基", self.timebase)
             self.amplitude = self.combo([("自动", None)] + [(f"{v} LSB/格", v) for v in (25, 50, 100, 250, 500, 1000)])
-            self.amplitude.currentIndexChanged.connect(self.draw_scope)
+            self.amplitude.currentIndexChanged.connect(self.reset_view)
             self.form_row(form, "垂直刻度", self.amplitude)
             self.trigger_mode = self.combo([("自由采集", 0), ("边沿触发", 1)])
             self.trigger_mode.currentIndexChanged.connect(self.apply_trigger)
@@ -840,7 +868,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.readings = {}
             for name in ("频率", "峰峰值", "平均值", "RMS", "采样率"):
                 group = QtWidgets.QVBoxLayout()
-                group.addWidget(self.label(name))
+                group.addWidget(self.label("交流 RMS" if name == "RMS" else name))
                 value = self.label("—", "reading")
                 group.addWidget(value)
                 row.addLayout(group, 1)
@@ -898,9 +926,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             layout.addWidget(self.progress)
             layout.addWidget(self.label("全览 · 拖动选区查看原始样点", "section"))
             self.overview = self.plot("overview")
-            self.overview_max = self.overview.plot(pen=pg.mkPen("#62dce7", width=1))
-            self.overview_min = self.overview.plot(pen=pg.mkPen("#62dce7", width=1))
-            self.overview.addItem(pg.FillBetweenItem(self.overview_min, self.overview_max, (98, 220, 231, 55)))
+            self.overview_max = self.overview.plot(pen=pg.mkPen("#ffcf59", width=1))
+            self.overview_min = self.overview.plot(pen=pg.mkPen("#ffcf59", width=1))
+            self.overview.addItem(pg.FillBetweenItem(self.overview_min, self.overview_max, (255, 207, 89, 46)))
             self.region = pg.LinearRegionItem(brush=(152, 204, 255, 50), pen=pg.mkPen("#9ccaff"))
             self.region.sigRegionChanged.connect(self.region_changed)
             self.overview.addItem(self.region, ignoreBounds=True)
@@ -920,7 +948,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.detail_fill = pg.FillBetweenItem(self.detail_band_min, self.detail_band_max,
                                                   (98, 220, 231, 40))
             self.detail.addItem(self.detail_fill)
-            self.detail_curve = self.detail.plot(pen=pg.mkPen("#62dce7", width=1.4))
+            self.detail_curve = self.detail.plot(pen=pg.mkPen("#ffcf59", width=1.4))
             self.detail_curve.setDownsampling(auto=True, method="peak")
             self.detail_curve.setClipToView(True)
             self.record_markers = []
@@ -975,7 +1003,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.level.setEnabled(self.edge.isEnabled())
             self.trigger_line.setMovable(self.level.isEnabled())
             self.trigger_line.setVisible(bool(self.trigger_mode.currentData()))
-            self.sync_display.setEnabled(not self.trigger_mode.currentData())
+            self.sync_display.setEnabled(not self.review and not self.trigger_mode.currentData())
             self.save_screen_button.setEnabled(self.frame is not None)
             self.save_record_button.setEnabled(self.record is not None and idle)
             self.export_view_button.setEnabled(self.record is not None and idle)
@@ -983,6 +1011,18 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.probe_button.setEnabled(idle and controllable)
             self.command_text.setEnabled(idle and controllable and self.board_ready)
             self.measure_button.setEnabled(idle and controllable and self.board_ready)
+            self.run_state.setText("连接中断" if self.source_error else "历史回放" if self.review and self.pages.currentIndex() == 0
+                                   else "●  运行" if self.running else "■  停止")
+            self.auto_button.setEnabled(not self.review)
+            self.unit.setEnabled(not self.review)
+            self.calibrate_button.setEnabled(not self.review)
+            self.fft_button.setEnabled(not self.review or not self.fft_restore_env)
+            if self.review:
+                for widget in (self.run_button, self.frame_button, self.channel, self.timebase,
+                               self.trigger_mode, self.edge, self.level, self.env_preview,
+                               self.measure_button):
+                    widget.setEnabled(False)
+                self.trigger_line.hide()
 
         # -- P1 包络预览 ------------------------------------------------------
         def update_env_engine(self):
@@ -1028,7 +1068,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if self.record_state == "cancelled":
                 self.record_state = ""
             if sim:
-                self.notice.setText("包络预览 · 约 %d fps" % ENV_FPS if checked
+                self.notice.setText("包络预览" if checked
                                     else "已关闭包络预览 · 恢复普通采样帧")
                 self.draw_scope()
                 return
@@ -1048,7 +1088,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 # v1.16.0：ENV 1 后补查一次 STAT，让开关旁的引擎标签显示真实 envrv。
                 # 发出即忘（poll_env_engine），补查失败也不阻塞/不打断预览切换。
                 self.poll_env_engine(force=True)
-            self.notice.setText("包络预览 · 约 %d fps" % ENV_FPS if enabled
+            self.notice.setText("包络预览" if enabled
                                 else "已关闭包络预览 · 恢复普通采样帧")
 
         # -- P4 取消武装 -------------------------------------------------------
@@ -1217,6 +1257,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
 
         def sync_settings(self, state):
             self.current_period = state.get("period", self.current_period)
+            if isinstance(state.get("ns"), int):
+                self.input_ns = state["ns"]
             self.set_choice(self.channel, state.get("ch"))
             self.set_choice(self.trigger_mode, state.get("trg"))
             self.set_choice(self.edge, state.get("edge"))
@@ -1271,9 +1313,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                              and getattr(self.pending, "reply", "") in ("deep", "deep_env", "deepwin"))
                 if not receiving or self.workflow is None:
                     if self.running or self.capture_live:
-                        self.frame = frame
-                        self.frame_fs = model.fs if model.fs > 0 else args.fs
-                        self.redraw = True
+                        self.accept_preview(frame, model.fs if model.fs > 0 else args.fs)
                 return
             if event["type"] != "reply":
                 return
@@ -1281,14 +1321,26 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             kind, fields = event["kind"], event["kv"]
             if kind == "stat":
                 self.sync_settings(fields)
-            if event.get("cmd") == "STOP":
+            if event.get("cmd") == "NS" and event.get("values"):
+                try:
+                    self.input_ns = int(event["values"][0])
+                except (TypeError, ValueError):
+                    self.input_ns = None
+            # Recorded board replies cannot control the local file player.
+            if controllable and event.get("cmd") == "STOP":
                 self.running = False
-            elif event.get("cmd") == "PROD":
+            elif controllable and event.get("cmd") == "PROD":
                 self.running = event["values"][:1] in (["1"], ["2"])
             if replay and kind in ("deep", "deep_env"):
                 self.replay_record(kind, fields)
 
         def tick(self):
+            tenths = int(self.elapsed()*10)
+            if tenths != getattr(self, "_clock_tenths", None):
+                self._clock_tenths = tenths
+                self.clock_label.setText(("回放 " if replay else "运行 ") + f"{tenths/10:.1f} s")
+            self.update_meter()
+            self.fade_trace()
             if self.boot_future is not None and self.boot_future.done():
                 self.finish_boot()
             if self.closed or self.source_error:
@@ -1299,6 +1351,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     self.demo_frame()
                 return
             data = source.read(65536) if self.running or not replay else b""
+            self.rx_bytes += len(data)
             if self.record_bytes is not None:
                 self.record_bytes.extend(data)
             if isinstance(transport, scope.MailboxTransport):
@@ -1369,7 +1422,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if not self.env_preview.isChecked():
                 return base
             # v1.16.0：顺带体现预览包络的引擎来源（rv -> 软核；arm/bad -> ARM 回落）。
-            return "%s · 包络预览 %d fps · %s" % (base, ENV_FPS, env_engine_short(self.envrv))
+            return "%s · 包络预览 · %s" % (base, env_engine_short(self.envrv))
 
         def timing_steps(self):
             base = model.fclk / self.current_period if model.fclk else args.fs
@@ -1418,6 +1471,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.notice.setText(self.run_status())
 
         def toggle_run(self):
+            if not self.running:
+                self.start_clock()
             if self.record_state == "cancelled":
                 self.record_state = ""
             if sim or replay or read_only:
@@ -1602,10 +1657,18 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             plot.setYRange(middle - span / 2, middle + span / 2, padding=0)
 
         def draw_scope(self, *_):
-            division = self.frame_timebase
-            if self.timebase.currentData() is None:
+            division = self.review[self.timeline.value()][2] if self.review else self.frame_timebase
+            if self.frame:
+                key = (self.frame["ch"], self.frame_fs, bool(self.frame.get("is_env")),
+                       division, self.active_units(self.frame["ch"]),
+                       self.review[self.timeline.value()][5] if self.review else None)
+                if self.view_key != key:
+                    self.manual_view = False
+                    self.update_view_note()
+                    self.view_key = key
+            if division is None:
                 division = (self.frame["ns"] - 1) / (self.frame_fs * DIVISIONS) if self.frame else .0002
-            if division > 0:
+            if division > 0 and not self.manual_view and not self.review:
                 self.wave.getAxis("bottom").setTickSpacing(division, division / 5)
                 self.wave.setXRange(0, division * DIVISIONS, padding=0)
             if self.frame is None:
@@ -1622,21 +1685,42 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             calibrated = np.asarray(values) * gain + zero
             envelope = frame.get("is_env")
             hz, edge = (0.0, None) if envelope else periodic_alignment(values, fs)
-            sync = self.sync_display.isChecked() and not self.trigger_mode.currentData() and not envelope
+            sync = not self.review and self.sync_display.isChecked() and not self.trigger_mode.currentData() and not envelope
             self.display_origin = edge if sync and edge is not None else 0.0
+            previous_offset = self.time_offset
+            timed = self.history_axis(frame, gain, zero)
+            if self.cursor_button.isChecked() and self.time_offset != previous_offset:
+                for line in self.cursors:
+                    line.setValue(line.value() + self.time_offset - previous_offset)
+            axis = self.wave.getAxis("bottom")
+            axis.enableAutoSIPrefix(not timed)
+            if timed:
+                self.wave.setLabel("bottom", "回放时间 (s)" if replay else "运行时间 (s)", units="")
+                axis.setTickSpacing()
+                if not self.manual_view:
+                    span = max(1, len(values) // (2 if envelope else 1) - 1) * self.x_step
+                    self.wave.setXRange(self.time_offset, self.time_offset + span, padding=.015)
             if envelope:
-                self.wave.setLabel("bottom", "包络桶")
+                if not timed:
+                    self.wave.setLabel("bottom", "包络桶", units="")
                 self.wave.getAxis("bottom").setTickSpacing()
-                x = np.arange(len(values) // 2)
-                self.wave.setXRange(0, max(1, len(x) - 1), padding=0)
+                x = self.time_offset + np.arange(len(values) // 2) * self.x_step
+                if not timed and not self.manual_view:
+                    self.wave.setXRange(0, max(1, len(x) - 1), padding=0)
                 self.wave_min.setData(x, calibrated[::2])
                 self.curve.setData(x, calibrated[1::2])
             else:
-                self.wave.setLabel("bottom", "时间", units="s")
+                if not timed:
+                    self.wave.setLabel("bottom", "时间", units="s")
                 self.wave_min.setData([], [])
-                self.curve.setData((np.arange(len(values)) - self.display_origin) / fs, calibrated)
+                self.curve.setData(self.time_offset + (np.arange(len(values)) - self.display_origin) / fs, calibrated)
             self.wave_fill.setVisible(bool(envelope))
-            self.fit_amplitude(self.wave, calibrated, self.amplitude.currentData(), gain)
+            if not self.manual_view:
+                self.fit_amplitude(self.wave, calibrated, self.amplitude.currentData(), gain)
+            self.add_trace(values, gain, zero, envelope)
+            if getattr(self, "paint_frame", None) is not frame:
+                self.paint_frame = frame
+                self.paint_pending = True
             if envelope:
                 # 包络帧只有桶级 min/max：逐点统计（频率/平均值/RMS）不能从它算出来，
                 # 显示「—」而不是把桶级数值伪装成样点读数。
@@ -1653,23 +1737,25 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.readings["采样率"].setText(scope.fmt_si(fs, "Sa/s") + fs_note)
             points = f"{len(values) // 2} 桶包络" if envelope else f"{len(values):,} 点"
             sync_text = ("\n显示同步 · 已对齐" if edge is not None else "\n显示同步 · 暂无稳定边沿") if sync else ""
-            env_text = f"\n包络预览 · 约 {ENV_FPS} fps（桶级，平均值/RMS/频率显示「—」）" if envelope else ""
-            self.live_summary.setText(f"CH {frame['ch']} · {points}" + sync_text + env_text
+            env_text = "\n包络预览 · 桶级极值" if envelope else ""
+            self.live_summary.setText(("历史快照 · " if self.review else "") + f"CH {frame['ch']} · {points}" + sync_text + env_text
                                       + ("\n当前帧带触发标志" if frame.get("is_trigger") else ""))
-            if (envelope and self.running and self.workflow is None
-                    and self.record_state != "cancelled"):
-                self.notice.setText(f"包络预览 · 约 {ENV_FPS} fps（平均值/RMS/频率显示「—」；"
-                                    "切频谱/测量前会自动发 ENV 0）")
-            elif read_only and self.running:
-                self.notice.setText("正在显示板卡波形")
-            elif self.running and frame.get("is_trigger") and self.trigger_mode.currentData() and not self.workflow:
-                self.notice.setText("已触发 · 连续采集")
+            if not self.review:
+                if (envelope and self.running and self.workflow is None
+                        and self.record_state != "cancelled"):
+                    self.notice.setText("包络预览（平均值/RMS/频率显示「—」；"
+                                        "切频谱/测量前会自动发 ENV 0）")
+                elif read_only and self.running:
+                    self.notice.setText("正在显示板卡波形")
+                elif self.running and frame.get("is_trigger") and self.trigger_mode.currentData() and not self.workflow:
+                    self.notice.setText("已触发 · 连续采集")
             self.cursor_reading()
             if self.fft_button.isChecked():
                 self.draw_fft()
             self.save_screen_button.setEnabled(True)
 
         def autoscale(self):
+            self.manual_view = False
             self.set_choice(self.amplitude, None)
             if self.frame and not self.frame.get("is_env"):
                 values = self.frame["values"]
@@ -1697,12 +1783,18 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.cursor_label.setText("包络视图 · 可用深记录原始波形查看样点时间")
                 return
             values = self.frame["values"]
-            a, b = [min(len(values) - 1, max(0, round(cursor.value() * self.frame_fs + self.display_origin)))
+            if self.review and any(not self.time_offset <= c.value() <= self.time_offset + (len(values)-1)/self.frame_fs
+                                   for c in self.cursors):
+                self.cursor_label.setText("请将两个游标移到黄色选中帧内")
+                return
+            a, b = [min(len(values) - 1, max(0, round((cursor.value() - self.time_offset) * self.frame_fs + self.display_origin)))
                     for cursor in self.cursors]
             gain, _, unit = self.active_units(self.frame["ch"])
             delta = self.format_amplitude((values[b] - values[a]) * gain, unit)
-            self.cursor_label.setText(f"A  {(a - self.display_origin) / self.frame_fs * 1000:.3f} ms"
-                                      f"      B  {(b - self.display_origin) / self.frame_fs * 1000:.3f} ms"
+            def at(i):
+                offset = (i - self.display_origin) / self.frame_fs
+                return f"{self.time_offset + offset:.6f} s" if self.review else f"{offset*1000:.3f} ms"
+            self.cursor_label.setText(f"A  {at(a)}      B  {at(b)}"
                                       f"      Δt  {abs(b - a) / self.frame_fs * 1e6:.1f} µs"
                                       f"      Δ幅度  {delta}")
 
@@ -1714,7 +1806,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     if controllable and self.board_ready and self.workflow is None:
                         self.start(self.env_workflow(True), "恢复包络预览")
                 return
-            if controllable and self.board_ready and self.workflow is None and self.env_preview.isChecked():
+            if not self.review and controllable and self.board_ready and self.workflow is None and self.env_preview.isChecked():
                 # 板端 FFT 需要普通采样帧：先 STOP 并自动发 ENV 0，再恢复 PROD。
                 self.fft_restore_env = True
                 self.start(self.fft_workflow(), "正在关闭包络预览读取频谱")
@@ -1767,7 +1859,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     return
             values = [source._sample(start + i * rate) for i in range(points)]
             self.demo_position += points * rate + 1
-            self.frame_fs = args.fs // rate
+            demo_fs = args.fs // rate
             envelope = self.env_preview.isChecked()
             if envelope:
                 # 模拟 ENV 1：板端把一帧压成桶级 min/max（这里 512 桶 = 1024 值），
@@ -1781,12 +1873,16 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 payload = pairs
             else:
                 payload = values
-            self.frame = {"values": payload, "is_trigger": triggered, "ch": self.channel.currentData(),
+            frame = {"values": payload, "is_trigger": triggered, "ch": self.channel.currentData(),
                           "ns": len(payload), "seq": source.seq, "is_env": envelope}
             source.seq += 1
-            self.draw_scope()
+            frame["input_ns"] = len(values)
+            self.accept_preview(frame, demo_fs)
+            if not self.review:
+                self.draw_scope()
 
         def capture_record(self, trigger):
+            self.start_clock()
             if sim:
                 self.demo_record(trigger)
                 return
@@ -1841,6 +1937,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             words = ("REC", pre) + (("t",) if trigger else ())
             reply = Command(words, reply="rec", timeout=10,
                             status="正在武装触发记录（REC 非阻塞）")
+            arm_request = self.elapsed()
+            previous_query = arm_request
             yield reply
             if reply.error is not None:
                 # 老位流没有 DEEP_FEED 能力位：REC 回 404/501。自动转老 PRE+CAP，
@@ -1868,18 +1966,21 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             cancelled = False
             while True:
                 stat = Command(("STAT",), reply="stat", timeout=3)
+                query = self.elapsed()
                 yield stat
+                observed = self.elapsed()
                 if self.cancel_requested:
                     cancelled = True
                     break
                 polls += 1
-                rec = self.rec_stat or parse_rec_state(stat.result.get("rec"))
+                rec = parse_rec_state(stat.result.get("rec"))
                 if rec:
                     self.record_state = "done" if rec.get("done") else "waiting"
                     if rec.get("done"):
                         self.record_early = bool(rec.get("early"))
                         self.record_armed = False
                         break
+                    previous_query = query
                     self.notice.setText(self.rec_status_text(rec))
                 if polls > STAT_POLL_LIMIT:
                     raise ValueError("触发记录等待超时（STAT 未报 done）")
@@ -1923,6 +2024,14 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 early=self.record_early)
             captured.settings = self.record_settings(trigger)
             captured.settings.update(record_early=self.record_early)
+            if trigger:
+                # The status reports completion, not the edge. Bound it using
+                # successive request/reply times before transferring the envelope.
+                post = RECORD_FRAME / fs
+                lo = max(arm_request, previous_query - post)
+                hi = max(lo, observed - post)
+                captured.settings.update(trigger_run_s=(lo+hi)/2, trigger_window_s=[lo, hi],
+                                         trigger_clock="host_poll", done_seen_s=observed)
             captured.rec_ms = 0
             captured.trig_ptr = (self.rec_stat or {}).get("trig") or 0
             self.record = captured
@@ -1959,6 +2068,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.capture_record(self.rec_trigger)
 
         def legacy_record_workflow(self, trigger):
+            self.start_clock()
             count = self.depth.currentData() // RECORD_FRAME
             self.recording = True
             self.rec_trigger = trigger
@@ -1986,11 +2096,15 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                           status="等待触发" if trigger else "正在采集原始记录")
             self.progress.setRange(0, 0)
             self.record_bytes = bytearray()
+            requested = self.elapsed()
             yield raw
+            received = self.elapsed()
             if raw.result.get("mode") != ("t" if trigger else "f") or raw.result.get("frames") != count:
                 raise ValueError("板卡返回的记录模式或点数与本次设置不一致")
             captured = DeepRecord.read(raw.received, raw.result, fs)
             captured.settings = self.record_settings(trigger)
+            if trigger:
+                captured.settings.update(trigger_window_s=[requested, received], trigger_clock="legacy_cap")
             captured.raw = bytes(self.record_bytes)
             self.record = captured
             self.draw_record()
@@ -2155,11 +2269,14 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 if self.cancel_requested:
                     self.demo_cancel_armed()
                     return
+                edge_time = self.elapsed()
                 samples = [source._sample(start + (i - origin) * rate) for i in range(n)]
                 result = DeepRecord([], fs, self.channel.currentData(),
                                     origin if trigger else None, total=n, layer="envelope")
                 result.full = samples
                 result.settings = self.record_settings(trigger)
+                if trigger:
+                    result.settings.update(trigger_run_s=edge_time, trigger_clock="simulation")
                 result.envelope_source = "模拟数据"
                 group = n // BUCKETS
                 for i in range(0, n, group):
@@ -2230,9 +2347,12 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             def finish():
                 if self.closed:
                     return
+                edge_time = self.elapsed()
                 samples = [source._sample(start + (i - origin) * rate) for i in range(n)]
                 result = DeepRecord(samples, fs, self.channel.currentData(), origin if trigger else None)
                 result.settings = self.record_settings(trigger)
+                if trigger:
+                    result.settings.update(trigger_run_s=edge_time, trigger_clock="simulation")
                 result.envelope_source = "模拟数据"
                 group = n // BUCKETS
                 for i in range(0, n, group):
@@ -2326,7 +2446,21 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.region.setRegion(region)
             self.fit_amplitude(self.overview, fit_values, scale=gain)
             self.region.show()
+            stamp = record.settings.get("trigger_run_s")
+            window = record.settings.get("trigger_window_s")
+            clock = record.settings.get("trigger_clock")
+            timing = ""
+            if record.trigger_index is not None:
+                if isinstance(stamp, (float, int)) and math.isfinite(stamp):
+                    timing = (f"模拟触发 · 运行 {stamp:.3f} s" if clock == "simulation"
+                              else f"触发估计 · 运行约 {stamp:.3f} s")
+                if (isinstance(window, list) and len(window) == 2
+                        and all(isinstance(t, (float, int)) and math.isfinite(t) for t in window)):
+                    timing += (f"（{window[0]:.3f}–{window[1]:.3f} s）" if timing
+                               else f"触发区间 · 运行 {window[0]:.3f}–{window[1]:.3f} s")
+                timing = timing or "触发运行时刻未知"
             for marker in self.record_markers:
+                marker.label.setFormat("触发 Δt = 0")
                 marker.setVisible(record.trigger_index is not None)
             self.region_changed()
             trigger = f"触发前 {origin:,} 点" if record.trigger_index is not None else "立即记录"
@@ -2336,7 +2470,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             windows = f" · 已取回 {len(record.windows)} 个样点窗口" if record.windows else ""
             early = (" · early=1（触发早于预热完成，pre 段可能含旧数据，可重新武装）"
                      if record.early else "")
-            self.record_info.setText(f"CH {record.channel} · {record.n:,} 点 · "
+            self.record_info.setText((timing + "   |   " if timing else "") + f"CH {record.channel} · {record.n:,} 点 · "
                                      f"{scope.fmt_si(fs, 'Sa/s')}{nominal} · {trigger}{label}"
                                      f"{windows}{early}")
 
@@ -2492,6 +2626,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.abort_armed_on_close()
             if not self.closed:
                 self.closed = True
+                self.player.stop()
                 self.timer.stop()
                 if self.boot_executor:
                     self.boot_executor.shutdown(wait=False)

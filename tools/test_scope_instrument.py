@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Exercise the desktop controls with offscreen Qt and a fragmented device stream."""
 
+import json
 import math
 import os
 from pathlib import Path
@@ -269,7 +270,8 @@ class InstrumentTests(unittest.TestCase):
         pg, QtCore, QtGui, QtWidgets = scope._load_qt()
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         # 清掉上一轮 GUI 留下的 QSettings（校准/包络预览），否则测试结果依赖运行顺序。
-        QtCore.QSettings("EES331", "Scope").clear()
+        args.settings_name = "Scope-Tests"
+        QtCore.QSettings("EES331", args.settings_name).clear()
         errors = []
         timer = QtCore.QTimer()
         flow = None
@@ -420,6 +422,8 @@ class InstrumentTests(unittest.TestCase):
             record = win.record
             self.assertEqual(record.n, 131072)
             self.assertEqual(len(record.full), 131072)
+            self.assertIn("模拟触发 · 运行", win.record_info.text())
+            self.assertGreater(record.settings["trigger_run_s"], 0)
             self.assertEqual(record.trigger_index, 130048)
             self.assertEqual(len(record.minimum), 1024)
             self.assertEqual(record.envelope_source, "模拟数据")
@@ -434,6 +438,101 @@ class InstrumentTests(unittest.TestCase):
             self.assertGreater(len(win.detail_curve.xData), 0)
 
         self.drive(scope.parse_args(["--sim"]), scenario)
+
+    def test_scope_view(self):
+        def scenario(win):
+            from PySide6 import QtCore, QtGui, QtWidgets, QtTest
+            Qt = QtCore.Qt
+            while len(win.history) < 4:
+                yield
+            win.mode.setCurrentIndex(2)
+            self.assertTrue(win.trace.isVisible())
+            self.assertGreater(win.hits.max(), 0)
+            win.clear_trace.click()
+            self.assertEqual(win.hits.max(), 0)
+            win.mode.setCurrentIndex(4)
+            self.assertTrue(win.trace.isVisible())
+            win.history_button.click()
+            end = win.curve.xData[-1]
+            self.assertAlmostEqual(end, win.review[-1][4])
+            win.back.click()
+            self.assertLess(win.curve.xData[-1], end)
+            self.assertTrue(any(math.isnan(t) for t in win.neighbors.xData))
+            held = win.frame
+            before = win.accepted
+            while win.accepted < before + 2:
+                yield
+            self.assertIs(win.frame, held)
+            win.play.click()
+            while win.player.isActive():
+                yield
+            self.assertIs(win.frame, win.review[-1][0])
+            win.history_button.click()
+            self.assertIs(win.frame, win.history[-1][0])
+            win.env_preview.setChecked(False)
+            while win.frame["is_env"]:
+                yield
+            vp = win.wave.viewport()
+            pos = vp.rect().center()
+            def wheel(mod):
+                event = QtGui.QWheelEvent(pos, vp.mapToGlobal(pos), QtCore.QPoint(), QtCore.QPoint(0,120),
+                                          Qt.MouseButton.NoButton, mod, Qt.ScrollPhase.ScrollUpdate, False)
+                QtWidgets.QApplication.sendEvent(vp, event)
+            def span(axis):
+                a, b = win.wave.viewRange()[axis]
+                return b-a
+            sx, sy = span(0), span(1)
+            wheel(Qt.KeyboardModifier.NoModifier)
+            self.assertLess(span(0), sx)
+            self.assertAlmostEqual(span(1), sy)
+            wheel(Qt.KeyboardModifier.ControlModifier)
+            self.assertLess(span(1), sy)
+            start = win.wave.viewRange()[0][0]
+            QtTest.QTest.mousePress(vp, Qt.MouseButton.LeftButton, pos=pos)
+            QtTest.QTest.mouseMove(vp, pos + QtCore.QPoint(40, 0), 30)
+            QtTest.QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, pos=pos + QtCore.QPoint(40, 0))
+            self.assertNotEqual(start, win.wave.viewRange()[0][0])
+            view = win.wave.viewRange()
+            while "fps" not in win.meter.text():
+                yield
+            self.assertEqual(view, win.wave.viewRange())
+            QtTest.QTest.mouseDClick(vp, Qt.MouseButton.LeftButton, pos=pos)
+            self.assertFalse(win.manual_view)
+            self.assertAlmostEqual(span(0), sx)
+            win.cursor_button.click()
+            win.history_button.click()
+            self.assertAlmostEqual(win.curve.xData[-1], win.review[-1][4])
+            self.assertIn("Δt", win.cursor_label.text())
+            win.history_button.click()
+            self.assertAlmostEqual(win.curve.xData[0], 0.)
+        self.drive(scope.parse_args(["--sim"]), scenario)
+
+    def test_history_during_file_replay(self):
+        source = Path(__file__).resolve().parents[1] / "diag/fixtures/live_20261130_104518.bin"
+        args = scope.parse_args([])
+        args.replay_path = str(source)
+
+        def scenario(win):
+            while not win.history:
+                yield
+            win.history_button.click()
+            held = win.frame
+            while win.running:
+                yield
+            # STOP and PROD in a recorded command log must not pause playback.
+            self.assertEqual(win.rx_bytes, source.stat().st_size)
+            self.assertIn("KiB/s", win.meter.text())
+            self.assertIn("CRC", win.meter.text())
+            self.assertIs(win.frame, held)
+            for i in range(510):
+                win.accept_preview(dict(held, seq=i), win.frame_fs)
+            self.assertEqual(len(win.history), 500)
+            self.assertEqual(win.history[0][0]["seq"], 10)
+            self.assertIs(win.frame, held)
+            win.history_button.click()
+            self.assertEqual(win.frame["seq"], 509)
+
+        self.drive(args, scenario)
 
     def test_env_preview_board(self):
         board = Device(fw="1.15.0")
@@ -513,7 +612,7 @@ class InstrumentTests(unittest.TestCase):
                    and time.monotonic() < end):
                 yield
             self.assertEqual(win.env_engine_label.text(), "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
-            self.assertIn("包络预览 22 fps · 软核", win.run_status())
+            self.assertIn("包络预览 · 软核", win.run_status())
             self.assertIn("envrv=rv", win.log.toPlainText())   # 日志保留 STAT 原文
 
             # arm：软核未生效（老位流/任务超时等），ARM 回落。
@@ -587,7 +686,7 @@ class InstrumentTests(unittest.TestCase):
                 yield
             self.assertTrue(win.frame is not None and win.frame.get("is_env"))
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
-            self.assertIn("包络预览 22 fps · —", win.run_status())
+            self.assertIn("包络预览 · —", win.run_status())
             self.assertNotIn("envrv=", win.log.toPlainText())
 
         self.drive(scope.parse_args([]), scenario, board)
@@ -645,6 +744,11 @@ class InstrumentTests(unittest.TestCase):
                 self.assertEqual(len(record.minimum), 1024)
                 self.assertEqual(record.trigger_index, 2048)
                 self.assertEqual(record.envelope_source, "RISC-V")
+                self.assertIn("触发估计", win.record_info.text())
+                lo, hi = record.settings["trigger_window_s"]
+                self.assertLessEqual(lo, record.settings["trigger_run_s"])
+                self.assertLessEqual(record.settings["trigger_run_s"], hi)
+                self.assertLessEqual(hi, record.settings["done_seen_s"])
                 commands = board.commands[checkpoint:]
                 types = [c[0] for c in commands]
                 rec_cmd = next(c for c in commands if c[0] == "REC")
@@ -678,6 +782,9 @@ class InstrumentTests(unittest.TestCase):
                     win.export_view_button.click()
                 self.assertTrue((Path(temp) / "view.csv").is_file())
                 self.assertTrue((Path(temp) / "view.json").is_file())
+                saved = json.loads((Path(temp) / "view.json").read_text(encoding="utf8"))
+                self.assertEqual(saved["trigger_window_s"], [lo, hi])
+                self.assertEqual(saved["trigger_clock"], "host_poll")
                 # early=1 时警告并提示可重新武装。
                 board.early_trigger = True
                 previous = record
@@ -687,6 +794,7 @@ class InstrumentTests(unittest.TestCase):
                     yield
                 self.assertIsNot(win.record, previous)
                 self.assertTrue(win.record.early)
+                self.assertGreater(win.record.settings["trigger_run_s"], hi)
                 self.assertIn("早于预热完成", win.record_info.text())
 
                 # 连续触发记录：完成后自动重新武装。

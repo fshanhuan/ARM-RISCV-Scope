@@ -3,6 +3,12 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [PC v1.17.2] - 2026-12-15
+
+- 修复「包络引擎」状态在时基变化后不刷新：预览期间按 0.8 秒限流周期补查 `STAT`，`NS<128` 回落 `arm`、`bad` 恢复和首帧未算完都会自动跟上；未知 `envrv` 的 tooltip 明确提示无法识别。未改固件、位流或协议。
+- 上位机 `APP_VERSION="1.17.2"`，安装包 `EES331-Scope-Setup-1.17.2-x64.exe`（40,807,308 B，sha256 `fde34033…e20c345d`，同名 `.sha256` 旁文件在 `dist\`）。
+- 验证：`test_scope_instrument.py` 17/17、`gui_smoke.py` 108/108、`scope_serial.py --selftest` 42 项、真板 GUI 12 ok / 0 fail；真板时基切换 `rv -> arm -> rv` 4 ok / 0 fail。
+
 ## [PC v1.17.1] - 2026-12-15
 
 - 历史页按上位机运行秒数定位帧，缩小后显示同通道相邻帧，空白区不连线。

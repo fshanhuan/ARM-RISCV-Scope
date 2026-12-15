@@ -4,7 +4,9 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 ## Windows 安装版
 
-双击 `dist/EES331-Scope-Setup-1.16.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+双击 `dist/EES331-Scope-Setup-1.17.2-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+
+v1.17.2 修复：预览期间按 0.8 秒限流周期补查 `STAT`，时基变化造成的包络引擎回落（如 `NS<128` → `arm`）、`bad` 恢复和首帧未算完都会自动刷新标签；未知 `envrv` 在 tooltip 中明确提示无法识别。`APP_VERSION` 升到 1.17.2。
 
 v1.16.0 新增：示波器页「包络预览（ENV 1）」旁边加**包络引擎状态**标签，来源是固件 `STAT` 末尾
 新增的 `envrv=<none|arm|rv|bad>`——预览开时 `rv` 显示「包络引擎：RISC-V 软核 · 每帧与 ARM 核对」，

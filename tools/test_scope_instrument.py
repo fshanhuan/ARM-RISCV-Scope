@@ -642,6 +642,7 @@ class InstrumentTests(unittest.TestCase):
             while win.env_engine_label.text() != "包络引擎：—" and time.monotonic() < end:
                 yield
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            self.assertIn("无法识别", win.env_engine_label.toolTip())
 
             # ENV 0：STAT env=0/envrv=none，勾选被回填为关，标签「—」。
             board.envrv = None
@@ -713,6 +714,39 @@ class InstrumentTests(unittest.TestCase):
                 yield
             self.assertEqual(win.env_engine_label.text(), "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
             self.assertGreater(board.env_frames, 0)
+
+        self.drive(scope.parse_args([]), scenario, board)
+        self.assertTrue(board.closed)
+
+    def test_env_engine_refreshes_after_timebase_change(self):
+        """NS 变化可让固件从 rv 回落 arm；标签要自动跟上，不能停在旧的 rv。"""
+        board = Device(fw="1.16.0")
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            win.run_button.click()
+            while win.workflow:
+                yield
+            end = time.monotonic() + 5
+            while (win.env_engine_label.text() != "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(),
+                             "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
+            # 50 µs/格 -> NS=60 (<128)：固件 v1.16 改用 ARM 参考，STAT 报 envrv=arm。
+            # 主机不再手动发 STAT；预览期间必须自己限流补查并刷新标签。
+            board.envrv = "arm"
+            win.timebase.setCurrentIndex(win.timebase.findData(5e-5))
+            while win.workflow:
+                yield
+            end = time.monotonic() + 5
+            while (win.env_engine_label.text() != "包络引擎：ARM 回落（软核未生效）"
+                   and time.monotonic() < end):
+                yield
+            self.assertEqual(win.env_engine_label.text(),
+                             "包络引擎：ARM 回落（软核未生效）")
+            self.assertIn("包络预览 · ARM 回落", win.run_status())
 
         self.drive(scope.parse_args([]), scenario, board)
         self.assertTrue(board.closed)

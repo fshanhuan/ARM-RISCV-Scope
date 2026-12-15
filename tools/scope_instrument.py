@@ -1035,7 +1035,10 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if not preview_on:
                 tip = "包络预览已关闭（ENV 0），包络引擎未启用。"
             elif self.envrv is None:
-                tip = "STAT 尚未报告 envrv（老固件没有该字段，或还没收到 STAT）；显示「—」。"
+                if self.envrv_seen:
+                    tip = "STAT 的 envrv 取值无法识别；显示「—」（原文保留在日志）。"
+                else:
+                    tip = "STAT 尚未报告 envrv（老固件没有该字段，或还没收到 STAT）；显示「—」。"
             else:
                 tip = "STAT 报 envrv=%s；ENV 帧格式不变（128 对、525 B）。" % self.envrv
             label.setToolTip(tip)
@@ -1302,12 +1305,12 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     self.replay_frames.append(frame)
                 if (not replay and frame.get("is_env") and controllable and self.board_ready
                         and self.workflow is None and self.env_preview.isChecked()
-                        and self.envrv_seen and self.envrv in (None, "none")
+                        and self.envrv_seen
                         and time.monotonic() - self.env_poll_at >= ENV_POLL_MIN_S):
-                    # 已经看到板子发来的 ENV 帧，但最近一次 STAT 还报 envrv=none（典型是
-                    # PROD 后立刻查 STAT 时第一帧还没算完的竞态）-> 限流补查一次 STAT，
-                    # 让真实板上的标签能自动从「—」变成 rv/arm/bad。老固件 envrv_seen=False
-                    # （STAT 从未带该字段），不会反复补查。
+                    # v1.16.0：预览期间按限流周期补查 STAT。只在 envrv 还是 none 时查
+                    # 会漏掉「首帧后已变成 rv」以及之后的 NS 变化（如 NS<128 -> arm）、
+                    # 偶发 bad 后的恢复，标签会停在旧状态。老固件 envrv_seen=False
+                    # （STAT 从未带该字段），不会产生额外 STAT 流量。
                     self.poll_env_engine()
                 receiving = (self.pending is not None
                              and getattr(self.pending, "reply", "") in ("deep", "deep_env", "deepwin"))

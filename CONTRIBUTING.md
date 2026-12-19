@@ -33,7 +33,7 @@ PR 里所有 commit 都要有签核；漏了不用重写历史，补一个空提
 `git rebase --signoff` 即可：
 
 ```bash
-git rebase --signoff origin/main      # 给整条分支补签
+git rebase --signoff origin/scope-v1  # 给整条分支补签
 ```
 
 **没有 `Signed-off-by` 的 PR 不会被合并。**
@@ -73,7 +73,7 @@ PowerShell 脚本**必须纯 ASCII**（PS 5.1 按 ANSI 读脚本，中文会炸�
 
 1. **开 Issue 或先说清楚**：改寄存器语义、改协议、改 H1–H8 相关的常量，
    必须先在 Issue 里对齐 —— 这几处最容易把别人的交付物弄坏。
-2. **切分支**：`git switch -c fix/adc-pop-idx35`（不要直接往 `main` 推）。
+2. **切分支**：从 `scope-v1` 建立工作分支，例如 `git switch -c fix/adc-pop-idx35 scope-v1`。
 3. **只改 SPEC §1 里归属你的文件**：不要顺手改别人的文件，不要碰
    `docs/_legacy_11-22/`。
 4. **本地自检**：见第 5 节；没有硬件也要能跑 `--selftest`。

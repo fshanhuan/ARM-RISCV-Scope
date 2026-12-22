@@ -285,6 +285,13 @@ class InstrumentTests(unittest.TestCase):
         self.assertEqual(instrument.env_engine_short("bad"), "ARM 回落")
         self.assertEqual(instrument.env_engine_short(None), "—")
 
+    def test_interpolated_fft(self):
+        fs = 115740
+        signal = [math.sin(math.tau * i / 64) for i in range(233)]
+        f, amp = scope.fft_spectrum(signal, fs)
+        self.assertAlmostEqual(instrument.spectral_peak(f, amp), fs / 64, delta=12)
+        self.assertIsNone(instrument.spectral_peak(f, amp * 0))
+
     def test_frequency(self):
         sine = [round(2048 + 19 * math.sin(2 * math.pi * i / 115)) for i in range(850)]
         self.assertAlmostEqual(instrument.estimate_frequency(sine, 115000), 1000, places=0)
@@ -414,12 +421,18 @@ class InstrumentTests(unittest.TestCase):
 
     def test_simulated_controls(self):
         def scenario(win):
-            # P1：包络预览默认开（QSettings 默认 true），第一帧就是包络帧。
-            self.assertTrue(win.env_preview.isChecked())
+            self.assertFalse(win.env_preview.isChecked())
             while win.frame is None:
                 yield
-            self.assertTrue(win.frame["is_env"])
-            self.assertIn("包络预览", win.live_summary.text())
+            self.assertFalse(win.frame["is_env"])
+            original = win.frame
+            win.env_preview.click()
+            win.fft_button.click()
+            self.assertIs(win.frame, original)
+            self.assertTrue(win.local_band.isVisible())
+            self.assertEqual(len(win.fft_curve.xData), len(original["values"]) // 2 + 1)
+            self.assertIn("本地包络", win.live_summary.text())
+            win.fft_button.click()
             for name in ("平均值", "RMS", "频率"):
                 self.assertNotEqual(win.readings[name].text(), "—")
             win.trigger_mode.setCurrentIndex(win.trigger_mode.findData(0))
@@ -467,6 +480,110 @@ class InstrumentTests(unittest.TestCase):
 
         self.drive(scope.parse_args(["--sim"]), scenario)
 
+    def test_team_scene(self):
+        def scenario(win):
+            win.pages.setCurrentIndex(2)
+            win.team_button.click()
+            team = win.team
+            yield
+            self.assertTrue(team.isVisible())
+            self.assertFalse(team.art.isNull())
+            self.assertFalse(team.timer.isActive())
+            for card in reversed(team.cards):
+                card.click()
+            self.assertTrue(team.timer.isActive())
+            while team.blend < 1:
+                yield
+            win.pages.setCurrentIndex(0)
+            self.assertFalse(team.timer.isActive())
+            win.pages.setCurrentIndex(2)
+            team.reset.click()
+            self.assertFalse(team.selected)
+            win.escape_view()
+            self.assertFalse(team.isVisible())
+            win.motion_toggle.setChecked(False)
+            win.team_button.click()
+            for card in team.cards:
+                card.click()
+            self.assertEqual(team.blend, 1.)
+            self.assertFalse(team.timer.isActive())
+            team.back.click()
+            self.assertTrue(win.team_button.isVisible())
+
+        self.drive(scope.parse_args(["--sim"]), scenario)
+
+    def test_light_workspace(self):
+        def scenario(win):
+            while len(win.history) < 3:
+                yield
+            self.assertEqual([win.pages.tabText(i) for i in range(win.pages.count())],
+                             ["示波器", "深记录", "设置与帮助"])
+            win.resize(1060, 660)
+            yield
+            self.assertLessEqual(win.minimumSizeHint().width(), 1060)
+            self.assertGreater(win.wave.height(), 260)
+            self.assertLessEqual(win.side_scroll.widget().width(), win.side_scroll.viewport().width())
+            self.assertEqual(win.threshold.value(), 500)
+            win.threshold.setValue(375)
+            self.assertEqual(win.level.value(), 1536)
+            win.level.setValue(1024)
+            self.assertEqual(win.threshold.value(), 250)
+            win.unit.setCurrentIndex(win.unit.findData("LSB"))
+            self.assertEqual(win.trigger_line.value(), 1024)
+            win.unit.setCurrentIndex(win.unit.findData("V"))
+            self.assertAlmostEqual(win.trigger_line.value(), .25)
+            original = win.timebase.currentIndex()
+            win.steppers[1][2].click()
+            self.assertEqual(win.timebase.currentIndex(), original + 1)
+            win.sidebar_button.click()
+            self.assertTrue(win.side_scroll.isHidden())
+            self.assertFalse(win.settings.value("ui/sidebar", True, bool))
+            win.focus_button.click()
+            self.assertTrue(win.isFullScreen())
+            yield
+            # The default offscreen screen is only 800 px wide. Qt can drop
+            # full-screen state if a window is wider than the virtual display.
+            if win.screen().size().width() >= win.minimumWidth():
+                self.assertTrue(win.isFullScreen())
+            self.assertTrue(win.pages.tabBar().isHidden())
+            win.leave_focus()
+            self.assertTrue(win.side_scroll.isHidden())
+            win.sidebar_button.click()
+            win.history_button.click()
+            self.assertFalse(win.steppers[1][2].isEnabled())
+            self.assertTrue(win.speed.isVisible())
+            self.assertEqual(win.wave.getAxis("bottom").labelUnits, "s")
+            win.speed.setCurrentIndex(win.speed.findData(20))
+            self.assertEqual(win.player.interval(), 50)
+            win.play.click()
+            win.pages.setCurrentIndex(2)
+            self.assertFalse(win.player.isActive())
+            self.assertEqual(win.play_rate.currentData(), 20)
+            win.grid_toggle.click()
+            win.motion_toggle.click()
+            self.assertFalse(win.settings.value("ui/grid", True, bool))
+            self.assertFalse(win.settings.value("ui/motion", True, bool))
+            win.reset_display()
+            self.assertEqual(win.player.interval(), 100)
+            self.assertTrue(win.grid_toggle.isChecked())
+            win.pages.setCurrentIndex(0)
+            win.history_button.click()
+            win.diagnostics_button.click()
+            self.assertTrue(win.meter.isVisible())
+            win.diagnostics_button.click()
+            win.pages.setCurrentIndex(1)
+            win.deep_trigger_button.click()
+            while win.record is None:
+                yield
+            self.assertTrue(win.center_button.isEnabled())
+            win.region.setRegion((-600 / win.record.fs, -400 / win.record.fs))
+            win.center_button.click()
+            left, right = win.region.getRegion()
+            self.assertLess(left, 0)
+            self.assertAlmostEqual(left, -right)
+
+        self.drive(scope.parse_args(["--sim"]), scenario)
+
     def test_scope_view(self):
         def scenario(win):
             from PySide6 import QtCore, QtGui, QtWidgets, QtTest
@@ -481,6 +598,12 @@ class InstrumentTests(unittest.TestCase):
             win.mode.setCurrentIndex(4)
             self.assertTrue(win.trace.isVisible())
             win.history_button.click()
+            self.assertTrue(win.browse_mode.currentData())
+            self.assertEqual(len(win.timeline.peaks), len(win.review))
+            self.assertAlmostEqual(win.curve.xData[-1], win.compact_ends[-1])
+            self.assertGreater(win.wave.viewRange()[0][1] - win.wave.viewRange()[0][0],
+                               3 * (win.curve.xData[-1] - win.curve.xData[0]))
+            win.browse_mode.setCurrentIndex(1)
             end = win.curve.xData[-1]
             self.assertAlmostEqual(end, win.review[-1][4])
             win.back.click()
@@ -562,13 +685,59 @@ class InstrumentTests(unittest.TestCase):
 
         self.drive(args, scenario)
 
+    def test_raw_board_envelope_fft_history(self):
+        board = Device(fw="1.18.0")
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertEqual(board.env, 0)
+            win.run_button.click()
+            while win.workflow or len(win.history) < 3:
+                yield
+            self.assertFalse(win.frame["is_env"])
+            checkpoint = list(board.commands)
+            win.env_preview.click()
+            win.fft_button.click()
+            self.assertEqual(checkpoint, board.commands)
+            self.assertTrue(win.local_band.isVisible())
+            self.assertEqual(len(win.fft_curve.xData), board.n // 2 + 1)
+            win.history_button.click()
+            win.back.click()
+            self.assertIs(win.frame, win.review[-2][0])
+            self.assertTrue(win.local_band.isVisible())
+            self.assertIsNotNone(win.fft_curve.xData)
+            win.history_button.click()
+            win.pages.setCurrentIndex(2)
+            self.assertTrue(win.calibrate_button.isVisible())
+            self.assertTrue(win.board_env.isVisible())
+            for _ in range(5):
+                win.version_button.click()
+            self.assertTrue(win.lab.isVisible())
+            win.lab.close()
+            self.assertIsNone(win.lab)
+            win.board_env.click()
+            while win.workflow or not win.frame["is_env"]:
+                yield
+            self.assertEqual(board.env, 2)
+            self.assertIsNone(win.fft_curve.xData)
+            win.pages.setCurrentIndex(0)
+            self.assertTrue(win.raw_button.isVisible())
+            win.raw_button.click()
+            while win.workflow or win.frame["is_env"]:
+                yield
+            self.assertEqual(board.env, 0)
+            self.assertIsNotNone(win.fft_curve.xData)
+
+        self.drive(scope.parse_args([]), scenario, board)
+
     def test_measured_preview_autoset_and_single(self):
         board = Device(fw="1.18.0")
 
         def scenario(win):
             while not win.board_ready:
                 yield
-            self.assertIn(("ENV", 2), board.commands)
+            self.assertIn(("ENV", 0), board.commands)
             win.auto_button.click()
             while win.workflow or win.frame is None:
                 yield
@@ -580,7 +749,7 @@ class InstrumentTests(unittest.TestCase):
             self.assertNotEqual(win.readings["RMS"].text(), "—")
             self.assertNotEqual(win.readings["频率"].text(), "—")
             self.assertTrue(win.wave.getAxis("bottom").labelUnits == "s")
-            self.assertFalse(any(command == ("ENV", 0) for command in board.commands))
+            self.assertEqual(board.env, 2)
 
             board.signal = False
             end = time.monotonic() + 1
@@ -648,9 +817,11 @@ class InstrumentTests(unittest.TestCase):
 
             while not win.board_ready:
                 yield
-            # 连接时 STAT 是 env=0/envrv=none；预览按默认开补发了 ENV 1，但标签只认
-            # STAT 回读：还没收到新 envrv 时显示「—」，不臆造「软核」。
-            self.assertTrue(win.env_preview.isChecked())
+            self.assertFalse(win.board_env.isChecked())
+            win.board_env.click()
+            while win.workflow:
+                yield
+            self.assertTrue(win.board_env.isChecked())
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
             win.run_button.click()
             while win.workflow:
@@ -692,8 +863,7 @@ class InstrumentTests(unittest.TestCase):
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
             self.assertIn("无法识别", win.env_engine_label.toolTip())
 
-            # Diagnostic settings do not expose a raw preview switch.
-            self.assertFalse(win.env_preview.isVisible())
+            self.assertTrue(win.env_preview.isVisible())
 
         self.drive(scope.parse_args([]), scenario, board)
         self.assertTrue(board.closed)
@@ -706,7 +876,10 @@ class InstrumentTests(unittest.TestCase):
         def scenario(win):
             while not win.board_ready:
                 yield
-            self.assertTrue(win.env_preview.isChecked())
+            win.board_env.click()
+            while win.workflow:
+                yield
+            self.assertTrue(win.board_env.isChecked())
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
             win.run_button.click()
             while win.workflow:
@@ -731,6 +904,9 @@ class InstrumentTests(unittest.TestCase):
             while not win.board_ready:
                 yield
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
+            win.board_env.click()
+            while win.workflow:
+                yield
             win.run_button.click()
             while win.workflow:
                 yield
@@ -751,6 +927,9 @@ class InstrumentTests(unittest.TestCase):
 
         def scenario(win):
             while not win.board_ready:
+                yield
+            win.board_env.click()
+            while win.workflow:
                 yield
             win.run_button.click()
             while win.workflow:

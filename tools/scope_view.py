@@ -10,6 +10,59 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
     import numpy as np
     Qt = QtCore.Qt
 
+    class HistorySlider(QtWidgets.QSlider):
+        """One min/max mark per captured frame, indexed by frame rather than time."""
+        def __init__(self):
+            super().__init__(Qt.Orientation.Horizontal)
+            self.peaks = []
+            self.setMouseTracking(True)
+
+        def set_frames(self, frames):
+            self.peaks = [(min(f["values"]), max(f["values"]), f["ch"], elapsed)
+                          for f, _, _, _, elapsed, _ in frames]
+            self.setFixedHeight(34 if frames else 18)
+            self.update()
+
+        def frame_at(self, event):
+            x = event.position().x() if hasattr(event, "position") else event.x()
+            ratio = (x - 6) / max(1, self.width() - 12)
+            return round(max(0., min(1., ratio)) * self.maximum())
+
+        def mousePressEvent(self, event):
+            if self.peaks and event.button() == Qt.MouseButton.LeftButton:
+                self.setValue(self.frame_at(event))
+                event.accept()
+                return
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event):
+            if not self.peaks:
+                return super().mouseMoveEvent(event)
+            i = self.frame_at(event)
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                self.setValue(i)
+            lo, hi, ch, end = self.peaks[i]
+            QtWidgets.QToolTip.showText(self.mapToGlobal(event.pos()),
+                                        f"第 {i+1} 帧   ·   CH {ch}   ·   {end:.3f} s   ·   {lo}–{hi} LSB", self)
+
+        def paintEvent(self, event):
+            if not self.peaks:
+                return super().paintEvent(event)
+            painter = QtGui.QPainter(self)
+            scale = (self.width() - 12) / max(1, self.maximum())
+            painter.setPen(QtGui.QPen(QtGui.QColor("#92bcd3"), min(3., max(1., scale * .7))))
+            for i, (low, high, _, _) in enumerate(self.peaks):
+                x = round(6 + scale*i)
+                painter.drawLine(x, 28 - round(high * 22/4095), x, 29 - round(low * 22/4095))
+            x = round(6 + scale*self.value())
+            painter.setPen(QtGui.QPen(QtGui.QColor("#176ca3"), 2))
+            painter.drawLine(x, 4, x, 31)
+            painter.setBrush(QtGui.QColor("#176ca3"))
+            painter.drawEllipse(QtCore.QPoint(x, 4), 3, 3)
+            if self.hasFocus():
+                painter.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 5, 5)
+            painter.end()
+
     class ScopeBox(pg.ViewBox):
         def wheelEvent(self, ev, axis=None):
             # Zoom about the sample below the pointer, independent of acquisition.
@@ -33,6 +86,11 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             self.neighbors.setZValue(-2)
             self.neighbor_key = None
             self.review = ()
+            self.compact_ends = []
+            self.browse_mode = self.combo([("连续浏览", True), ("真实时间轴", False)], True)
+            self.browse_mode.setToolTip("连续浏览压缩帧间空白，不跨帧连线。真实时间轴以电脑收到帧的时间定位。")
+            self.browse_mode.currentIndexChanged.connect(self.change_history_axis)
+            self.browse_mode.hide()
             self.manual_view = False
             self.view_key = None
             self.rx_bytes = self.paints = self.accepted = 0
@@ -60,11 +118,14 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             self.mode.setToolTip("彩色密度按显示帧累计，蓝 → 青 → 黄 → 红表示出现次数从少到多")
             self.mode.currentIndexChanged.connect(self.change_mode)
             bar.addWidget(self.mode)
+            bar.addWidget(self.browse_mode)
             self.clear_trace = self.button("清除", self.clear_hits, bar)
             self.clear_trace.setEnabled(False)
             self.view_note = self.label("滚轮缩放时间   Ctrl + 滚轮缩放幅度   拖动平移")
+            self.view_note.setMinimumWidth(0)
+            self.view_note.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
             bar.addWidget(self.view_note, 1)
-            self.button("复位视图", self.reset_view, bar)
+            self.reset_button = self.button("复位视图", self.reset_view, bar)
             graphs.addLayout(bar)
             graphs.addWidget(self.wave, 4)
             strip = QtWidgets.QHBoxLayout()
@@ -73,7 +134,15 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             self.back = self.button("◀", lambda: self.step_history(-1), strip)
             self.play = self.button("播放", self.toggle_play, strip)
             self.forward = self.button("▶", lambda: self.step_history(1), strip)
-            self.timeline = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+            self.speed = self.combo([(f"{n} 帧/秒", n) for n in (1, 5, 10, 20, 25)],
+                                    self.settings.value("ui/fps", 10, int))
+            self.speed.setAccessibleName("历史回放速度")
+            self.speed.hide()
+            strip.addWidget(self.speed)
+            self.timeline = HistorySlider()
+            self.timeline.setAccessibleName("历史帧")
+            self.back.setAccessibleName("上一帧")
+            self.forward.setAccessibleName("下一帧")
             self.timeline.setRange(0, 0)
             self.timeline.valueChanged.connect(self.show_history)
             strip.addWidget(self.timeline, 1)
@@ -88,6 +157,10 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             graphs.addLayout(strip)
 
         def eventFilter(self, obj, event):
+            if (event.type() == QtCore.QEvent.Type.Wheel
+                    and isinstance(obj, (QtWidgets.QComboBox, QtWidgets.QAbstractSpinBox)) and not obj.hasFocus()):
+                event.ignore()
+                return True
             if (event.type() == QtCore.QEvent.Type.Paint and self.paint_pending
                     and obj is self.wave.viewport()):
                 self.paints += 1
@@ -110,6 +183,8 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
                 stats += (f"     {speed/1024:.2f} KiB/s     坏帧 {model.bad_frames}"
                           f"     CRC 错误 {model.bad_crc}     序号跳变 {model.seq_gaps}")
             self.meter.setText(stats)
+            errors = model.bad_frames + model.bad_crc + model.seq_gaps
+            self.health.setText("检测到异常帧 · 查看设备诊断" if errors else f"{link}  {fps:.1f} fps")
 
         def start_clock(self):
             if self.run_epoch is None:
@@ -141,10 +216,25 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             self.stop_play()
             entering = not self.review
             self.review = tuple(self.history) if entering else ()
+            self.browse_mode.setVisible(entering)
+            self.neighbor_key = None
+            self.neighbors.clear()
+            self.compact_ends.clear()
+            if entering:
+                # A compact axis is display-only. Retain the original arrival
+                # times for the clock, export and the real-time axis.
+                start = 0.
+                for f, fs, _, _, _, dt in self.review:
+                    n = len(f["values"]) // (2 if f.get("is_env") else 1)
+                    self.compact_ends.append(start + (n - 1) * (dt or 0))
+                    start += n * (dt or 0)
             self.view_key = None
             self.sync_display.setEnabled(not entering and not self.trigger_mode.currentData())
             self.history_button.setText("返回实时" if entering else "历史")
+            self.history_button.setToolTip("退出快照并显示最新帧" if entering else "冻结最近 500 帧的浏览快照，后台继续采集")
+            self.timeline.set_frames(self.review)
             self.timeline.setEnabled(entering)
+            self.speed.setVisible(entering)
             self.play.setEnabled(len(self.review) > 1)
             self.clear_hits()
             if entering:
@@ -157,8 +247,16 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
                 self.forward.setEnabled(False)
                 self.frame, self.frame_fs = self.history[-1][:2]
                 self.position.setText(f"已缓存 {len(self.history)} / 500 帧")
+                self.position.setToolTip("")
                 self.draw_scope()
             self.update_controls()
+            self.update_view_note()
+
+        def change_history_axis(self, *_):
+            if self.review:
+                self.neighbor_key = None
+                self.manual_view = False
+                self.show_history(self.timeline.value())
 
         def show_history(self, i):
             if not self.review:
@@ -171,9 +269,10 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             clock = time.strftime("%H:%M:%S", time.localtime(stamp))
             label = "回放" if self.is_file else "运行"
             self.position.setText(f"{i+1}/{len(self.review)}   {label} {elapsed:.3f} s   {clock}.{int(stamp*1000)%1000:03d}")
-            self.position.setToolTip("按上位机收到帧的时刻定位帧尾，帧间空白没有样点。黄色为当前帧，青色为相邻帧。"
+            self.position.setToolTip("按上位机收到帧的时刻定位帧尾，帧间空白没有样点。蓝色为当前帧，青色为相邻帧。"
                                      if step else "缺少可靠的桶间隔，横轴保留桶编号。")
             self.draw_scope()
+            self.update_view_note()
 
         def history_axis(self, frame, gain, zero):
             """Locate each frame independently. UART/file delivery is not continuous sampling."""
@@ -188,23 +287,37 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
                     self.neighbor_key = None
                 return False
             _, _, _, _, end, step = self.review[self.timeline.value()]
+            compact = self.browse_mode.currentData()
+            if compact:
+                end = self.compact_ends[self.timeline.value()]
             self.time_offset = end - (n-1)*step
             self.x_step = step
             if self.manual_view and old != self.time_offset:
                 self.wave.getViewBox().translateBy(x=self.time_offset-old)
-            key = (frame["ch"], env, gain, zero)
+            key = (frame["ch"], gain, zero, compact)
             if key != self.neighbor_key:
                 self.neighbor_key = key
                 xs, ys = [], []
-                for f, _, _, _, t, dt in self.review:
-                    if f["ch"] != frame["ch"] or bool(f.get("is_env")) != env or dt is None:
+                for index, (f, _, _, _, t, dt) in enumerate(self.review):
+                    if f["ch"] != frame["ch"] or dt is None:
                         continue
+                    if compact:
+                        t = self.compact_ends[index]
                     data = np.asarray(f["values"], dtype=float)
-                    for line in (data[::2], data[1::2]) if env else (data,):
+                    for line in (data[::2], data[1::2]) if f.get("is_env") else (data,):
                         xs.append(np.r_[t + (np.arange(len(line))-len(line)+1)*dt, np.nan])
                         ys.append(np.r_[line*gain+zero, np.nan])
                 self.neighbors.setData(np.concatenate(xs), np.concatenate(ys), connect="finite")
             return True
+
+        def history_range(self, span):
+            if not self.browse_mode.currentData():
+                return self.time_offset, self.time_offset + span
+            index = self.timeline.value()
+            first = max(0, min(index - 2, len(self.review) - 5))
+            last = min(len(self.review) - 1, first + 4)
+            left = self.compact_ends[first - 1] + (self.review[first - 1][5] or 0) if first else 0
+            return left, max(left + span, self.compact_ends[last])
 
         def stop_play(self):
             self.player.stop()
@@ -216,7 +329,7 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
             elif len(self.review) > 1:
                 if not self.forward.isEnabled():
                     self.timeline.setValue(0)
-                self.player.start(100)
+                self.player.start()
                 self.play.setText("暂停")
 
         def step_history(self, delta):
@@ -231,6 +344,9 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
         def update_view_note(self):
             if self.manual_view:
                 self.view_note.setText("手动视图   ·   双击波形复位")
+            elif self.review:
+                self.view_note.setText("省略帧间空白 · 蓝色为选中帧" if self.browse_mode.currentData()
+                                       else "按接收时间定位 · 空白区无采样")
             elif self.mode.currentData() == -2:
                 self.view_note.setText('出现次数　少　<span style="color:#468aff">■</span> '
                                        '<span style="color:#00dcda">■</span> '

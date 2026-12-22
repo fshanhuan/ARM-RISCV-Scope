@@ -4,26 +4,7 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 ## Windows 安装版
 
-双击 `dist/EES331-Scope-Setup-1.17.2-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
-
-v1.17.2 修复：预览期间按 0.8 秒限流周期补查 `STAT`，时基变化造成的包络引擎回落（如 `NS<128` → `arm`）、`bad` 恢复和首帧未算完都会自动刷新标签；未知 `envrv` 在 tooltip 中明确提示无法识别。`APP_VERSION` 升到 1.17.2。
-
-v1.16.0 新增：示波器页「包络预览（ENV 1）」旁边加**包络引擎状态**标签，来源是固件 `STAT` 末尾
-新增的 `envrv=<none|arm|rv|bad>`——预览开时 `rv` 显示「包络引擎：RISC-V 软核 · 每帧与 ARM 核对」，
-`arm`/`bad` 分别显示「包络引擎：ARM 回落（软核未生效）」/「包络引擎：ARM 回落（软核核对失败）」，
-`none`、未知取值、老固件没有该字段或关闭预览时显示「包络引擎：—」；连续预览/重新打开预览后补查
-`STAT` 刷新标签（发出即忘、不阻塞；首帧未算完时看到 ENV 帧后自动限流重试），提示条与 `run_status()`
-同步带「包络预览 22 fps · 软核」。
-ENV 帧格式完全不变（128 对、525 B）；`scope_serial.py` 的 STAT 解析/显示容错 `envrv`，老 GUI/CLI
-与老固件（无 `envrv`）照常工作。`APP_VERSION` 升到 1.16.0。
-
-v1.15.0 新增：示波器页「包络预览（ENV 1）」默认开（约 22 fps，包络帧下平均值/RMS/频率显示「—」，
-切频谱/测量前自动发 ENV 0）；深记录页「触发记录」走固件 `REC <n> [t] [w]` 非阻塞武装 →
-每 200 ms 轮询 `STAT` 的 `rec=` → done 后先 `STOP` 再取 `FMT 6 + CAP` 包络 → 视口防抖 100 ms 用
-`DEEPWIN <start> <len>` 取回样点级窗口（底层包络带 + 上层折线双层渲染；窗口帧严格按 0..4095
-12 位码校验，越界报「帧口径不一致」）；另有「连续触发记录」、「取消武装」、「导出当前视口」、
-「导出原始记录（慢，约 23 s）」。老固件（fw<1.15 或 REC 回 404/501）自动回退
-到原有 PRE+CAP 流程并提示。命令登记表新增 `REC` / `DEEPWIN`，`STAT` 追加 `rec=<armed>/<warm>/<done>/<early>/<trig>`。
+下载 [EES331 示波器 v1.18.3（Windows x64）](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Scope-Setup-1.18.3-x64.exe)，按向导安装后从开始菜单打开「EES331 示波器」。可以直接试用模拟演示或回放 `.bin` 抓包。连板时解压[板卡启动包 v1.18.0](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Board-1.18.0.zip)，并在连接设置中选择解压目录。[Windows 使用指南](windows/UserGuide.txt) · [交付与验收记录](../docs/结项_最终交付.md)
 
 重新构建需要 Windows x64、Python 3.12 x64 和 Inno Setup 6.7。使用 PowerShell 7 在仓库根目录运行以下命令。若编译器位于自定义目录，可用 `-InnoCompiler` 提供 `ISCC.exe` 路径。
 
@@ -37,6 +18,7 @@ pwsh -NoProfile -File scripts/build_scope_installer.ps1 -Python C:\Path\To\pytho
 
 | 文件 | 作用 | 需要 | 自检 |
 |---|---|---|---|
+| `scope_desktop.py` | Windows 上位机入口，支持模拟、回放与连接板卡 | PySide6-Essentials、pyqtgraph、pyserial | `--selftest` / `--sim` |
 | `scope_serial.py` | 示波器上位机：波形/游标/包络/FFT/CSV 导出；命令可走 JTAG 邮箱 | pyqtgraph + PyQt5（可选）、pyserial（仅 `--port`）、xsdb（仅 `--transport mailbox`） | `--selftest` |
 | `board_flash.py` | 上板：ps7_init + xsdb 烧 bit + dow elf + con，等 UART banner | xsdb（仅真烧）、pyserial（仅 banner） | `--selftest` |
 | `jtag_cmd.py` | 经 JTAG 邮箱下发**一条**命令（地址从 banner 抓） | xsdb、pyserial（仅 `--from-banner`） | `--dry` |

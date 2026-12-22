@@ -4,8 +4,8 @@
 
 在电脑上实时查看板端包络与同帧测量值，一键设置时基和触发。用单次捕获冻结波形，或在深记录里查看触发前后的原始样点，再保存 CSV 或截图。没有板卡也能试用模拟波形和回放真板抓包。
 
-[**下载 Windows 安装包**](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.16.0/EES331-Scope-Setup-1.16.0-x64.exe) ·
-[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/tag/v1.16.0) ·
+[**下载 Windows 安装包**](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Scope-Setup-1.18.3-x64.exe) ·
+[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Board-1.18.0.zip) ·
 [快速开始](#快速开始) ·
 [Windows 使用指南](tools/windows/UserGuide.txt)
 
@@ -26,11 +26,11 @@
 
 ### 无板体验
 
-1. [下载安装包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.16.0/EES331-Scope-Setup-1.16.0-x64.exe)（Windows 10 1809+ / Windows 11，x64）。
+1. [下载安装包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Scope-Setup-1.18.3-x64.exe)（Windows 10 1809+ / Windows 11，x64）。
 2. 从开始菜单打开「EES331 示波器」，选择「模拟演示」。也可以选择「回放原始抓包」，打开仓库里的[真板抓包样例](diag/fixtures/live_20261130_104518.bin)。
 3. 在「示波器」页试用时基、游标和频谱，切到「深记录」页试用触发记录。
 
-上述下载链接对应 **v1.16.0**。下面的方式可从 `scope-v1` 源码运行 **上位机 v1.18.3**。真板实时测量、自动设置和单次捕获需要配套的新固件。[版本记录](CHANGELOG.md)
+当前交付版为 **Windows 上位机 v1.18.3**，板卡配套 **固件 v1.18.0（`core_v23`）**。[发布页与校验文件](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/tag/v1.18.3) · [交付与验收记录](docs/结项_最终交付.md)
 
 <details>
 <summary>从源码运行 Windows 上位机</summary>
@@ -48,7 +48,7 @@ py -3.12 tools/scope_desktop.py --sim
 
 ### 连接板卡
 
-准备 EES-331、USB-JTAG、控制台串口和 Vivado 2025.2 的 XSDB。解压[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.16.0/ees331-scope-v1.16.0-win.zip)，从上位机选择「USB-JTAG 与串口」、对应的 COM 口和 XSDB 路径。需要冷启动时，勾选「FPGA 未配置时自动下载」并指定解压后的发布目录。板卡在线后点「运行」。[上板步骤](docs/QUICKSTART.md) · [连接说明](tools/windows/UserGuide.txt)
+准备 EES-331、USB-JTAG、控制台串口和 Vivado 2025.2 的 XSDB。解压[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Board-1.18.0.zip)，从上位机选择「USB-JTAG 与串口」、对应的 COM 口和 XSDB 路径。需要冷启动时，勾选「FPGA 未配置时自动下载」并指定解压后的发布目录。板卡在线后点「运行」。[上板步骤](docs/QUICKSTART.md) · [连接说明](tools/windows/UserGuide.txt)
 
 ### 构建 v1.18.0 固件
 

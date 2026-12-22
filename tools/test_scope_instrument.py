@@ -228,6 +228,9 @@ class Device(scope.Transport):
             elif cmd == "FMT":
                 self.fmt = args[0]
             elif cmd == "ENV":
+                if self.running and self.env == 2 and args[0] != 2:
+                    self.text("# ERR 400 STOP before changing ENV during measured preview")
+                    return True
                 self.env = args[0]
             elif cmd == "PROD":
                 self.mode = args[0]
@@ -691,7 +694,12 @@ class InstrumentTests(unittest.TestCase):
         def scenario(win):
             while not win.board_ready:
                 yield
+            self.assertEqual(board.env, 2)
+            win.board_env.click()
+            while win.workflow:
+                yield
             self.assertEqual(board.env, 0)
+            self.assertEqual(win.trigger_mode.currentData(), 1)
             win.run_button.click()
             while win.workflow or len(win.history) < 3:
                 yield
@@ -731,13 +739,39 @@ class InstrumentTests(unittest.TestCase):
 
         self.drive(scope.parse_args([]), scenario, board)
 
+    def test_reconnect_and_probe_during_measured_stream(self):
+        board = Device(fw="1.18.0")
+        board.env, board.running, board.mode, board.trg = 2, True, 3, 1
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertEqual(board.commands[:5], [("VER",), ("PLCHK",), ("STAT",), ("STOP",), ("ENV", 2)])
+            self.assertFalse(board.running)
+            win.run_button.click()
+            while win.workflow or win.frame is None:
+                yield
+            self.assertTrue(win.frame["measurement"])
+            self.assertEqual(win.measure_source.text(), "板端测量")
+            checkpoint = len(board.commands)
+            win.probe_button.click()
+            while win.workflow:
+                yield
+            self.assertTrue(win.board_ready)
+            self.assertTrue(win.running and board.running)
+            self.assertEqual(board.env, 2)
+            self.assertEqual(board.commands[checkpoint:], [("VER",), ("PLCHK",), ("STAT",)])
+
+        self.drive(scope.parse_args([]), scenario, board)
+
     def test_measured_preview_autoset_and_single(self):
         board = Device(fw="1.18.0")
 
         def scenario(win):
             while not win.board_ready:
                 yield
-            self.assertIn(("ENV", 0), board.commands)
+            self.assertIn(("ENV", 2), board.commands)
+            self.assertNotIn(("ENV", 0), board.commands)
             win.auto_button.click()
             while win.workflow or win.frame is None:
                 yield

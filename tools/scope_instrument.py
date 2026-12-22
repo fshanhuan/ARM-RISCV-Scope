@@ -831,8 +831,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.env_preview.setToolTip("在原始波形上叠加每桶的极值范围，不改变回传、频谱或导出数据。")
             self.env_preview.toggled.connect(self.draw_scope)
             toolbar.addWidget(self.env_preview)
-            self.board_env = QtWidgets.QCheckBox("板端压缩回传")
-            self.board_env.setToolTip("开启后仅传极值。关闭后恢复原始回传，自动触发切为正常触发。")
+            self.board_env = QtWidgets.QCheckBox("板端包络与测量")
+            self.board_env.setToolTip("新版固件回传桶极值和同帧测量。关闭后回传原始样点供电脑分析，自动触发切为正常触发。")
             if not controllable:
                 self.board_env.hide()
             self.board_env.toggled.connect(self.env_preview_toggled)
@@ -1249,7 +1249,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 else:
                     tip = "STAT 尚未报告 envrv（老固件没有该字段，或还没收到 STAT）；显示「—」。"
             else:
-                tip = "STAT 报 envrv=%s；ENV 帧格式不变（128 对、525 B）。" % self.envrv
+                tip = "包络引擎来源随测量帧更新。" if self.live_measurements else "包络引擎来源由 STAT 回报。"
             label.setToolTip(tip)
 
         def poll_env_engine(self, force=False):
@@ -1275,7 +1275,6 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.update_env_engine()
 
         def env_preview_toggled(self, checked):
-            # Every new connection starts in raw mode.
             self.update_env_engine()
             if self.record_state == "cancelled":
                 self.record_state = ""
@@ -1297,8 +1296,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 # v1.16.0：ENV 1 后补查一次 STAT，让开关旁的引擎标签显示真实 envrv。
                 # 发出即忘（poll_env_engine），补查失败也不阻塞/不打断预览切换。
                 self.poll_env_engine(force=True)
-            self.notice.setText("包络预览" if enabled
-                                else "已关闭包络预览 · 恢复普通采样帧")
+            self.notice.setText("板端包络预览" if enabled
+                                else "原始采集 · 读数和完整频谱由上位机计算")
 
         # -- P4 取消武装 -------------------------------------------------------
         def cancel_arming(self):
@@ -1403,6 +1402,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.start(self.probe_workflow(), "正在读取设备状态")
 
         def probe_workflow(self):
+            first_connect = not self.board_ready
             ver = Command(("VER",), reply="ver", timeout=55)
             yield ver
             self.version = ver.result
@@ -1416,14 +1416,26 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if pl.result.get("ok") != 1:
                 raise ValueError("固件已响应，采集逻辑自检未通过。")
             yield Command(("STAT",), reply="stat")
-            self.set_env_preview(False)
-            yield Command(("ENV", 0))
-            if self.trigger_mode.currentData() == AUTO_MODE:
-                self.set_choice(self.trigger_mode, 0)
+            auto_item = self.trigger_mode.model().item(self.trigger_mode.findData(AUTO_MODE))
+            auto_item.setEnabled(self.live_measurements)
+            if first_connect:
+                if self.live_measurements:
+                    # A previous client may have left Auto or Single armed.
+                    yield self.stop_step()
+                    yield Command(("ENV", 2))
+                    self.set_env_preview(True)
+                    self.set_choice(self.trigger_mode, AUTO_MODE)
+                else:
+                    yield Command(("ENV", 0))
+                    self.set_env_preview(False)
+                    if self.trigger_mode.currentData() == AUTO_MODE:
+                        self.set_choice(self.trigger_mode, 1)
             self.board_ready = True
             self.connection_label.setText(f"● 板卡在线   {self.version.get('fw', '')} / {self.version.get('bit', '')}")
             legacy = " · 该固件无 REC/DEEPWIN，记录走老 PRE+CAP 流程" if self.record_legacy else ""
-            if self.live_measurements:
+            if not first_connect:
+                self.notice.setText("板卡版本与状态已刷新")
+            elif self.live_measurements:
                 self.notice.setText("板卡就绪 · 选择运行、自动设置或单次捕获")
             else:
                 self.notice.setText("板卡就绪 · 升级固件可启用实时板端测量、自动设置和单次捕获" + legacy)
@@ -2041,7 +2053,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.measurement_state.setText("固件未提供同帧板端读数")
             self.readings["峰峰值"].setText("—" if vpp is None else self.format_amplitude(vpp, unit))
             source_label = ("模拟测量" if sim else "文件回放" if replay else
-                            "板端测量" if measurement else "上位机测量")
+                            "板端测量" if measurement else "板端包络" if envelope else "上位机测量")
             self.measure_source.setText(("历史 · " if self.review else "") + source_label)
             calibrated_unit = self.units(frame["ch"])[3]
             scale = "原始码" if unit == "LSB" else "已校准" if calibrated_unit else "标称换算 · 未校准"
@@ -2309,7 +2321,6 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
         def rec_workflow(self, trigger):
             count = self.depth.currentData() // RECORD_FRAME
             pre = count - 1
-            fs = model.fs if model.fs > 0 else args.fs
             self.rec_trigger = trigger
             self.recording = True
             self.record_state = "arming"
@@ -2321,6 +2332,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             yield self.stop_step()
             yield Command(("CH", self.channel.currentData()))
             yield from self.timing_steps()
+            fs = model.fs if model.fs > 0 else args.fs
             yield Command(("TRG", 0))
             yield Command(("ENV", 0))
             yield Command(("FMT", 2))

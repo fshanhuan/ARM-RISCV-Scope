@@ -50,6 +50,10 @@ FLAG_TRIG = 0x02      # bit1 触发帧
 FLAG_OVF = 0x04       # bit2 溢出
 FLAG_PACK12 = 0x08    # bit3 FMT 2：payload 是 12 bit LSB-first 打包
 FLAG_RVZ = 0x10       # bit4 FMT 3：payload 是 RVZ 压缩流（v1 或 v2，看流头版本字节）
+FLAG_MEAS = 0x40
+PREVIEW_MEASURE = struct.Struct("<4H2IH2B")
+PREVIEW_FIELDS = ("min", "max", "mean_q4", "rms_q4", "fs", "f_mhz",
+                  "input_ns", "engine", "measured_fs")
 FLAG_ETS = 0x20       # bit5 FMT 5：ETS 放大视图（**必须与 bit3 同现**，见 §3.5/§3.8）
 
 # RVZ-v1（规格 §4，三边逐位一致）
@@ -582,8 +586,15 @@ def rvz_frame_sizes(values):
 
 # ---- 二进制档 --------------------------------------------------------------
 
+def preview_buckets(sample_count):
+    """Return measured envelope bucket width and count."""
+    step = max(2, (sample_count + 127) // 128)
+    count = (sample_count + step - 1) // step - (sample_count % step == 1)
+    return step, count
+
+
 def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None,
-                 encoding="raw"):
+                 encoding="raw", measurement=None):
     """把采样值编成二进制帧（**主机侧**用；板子上的固件是另一份实现）。
 
     values : 可迭代 int（0..4095）。ENV 帧时是交错的 min,max,min,max,...
@@ -619,6 +630,11 @@ def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None
         elif env is False:
             flags &= ~FLAG_ENV
         payload = struct.pack("<%dH" % ns, *vals) if ns else b""
+    if measurement is not None:
+        if not flags & FLAG_ENV or encoding != "raw":
+            raise ValueError("preview measurements require an envelope")
+        flags |= FLAG_MEAS
+        payload += PREVIEW_MEASURE.pack(*(measurement[key] for key in PREVIEW_FIELDS))
     if ns > MAX_NS_HARD:
         raise BadLength("ns=%d 超过上限 %d" % (ns, MAX_NS_HARD))
     body = struct.pack("<B I H B B", ver & 0xFF, seq & 0xFFFFFFFF,
@@ -662,6 +678,9 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     is_pack12 = bool(flags & FLAG_PACK12)
     is_rvz = bool(flags & FLAG_RVZ)
     is_ets = bool(flags & FLAG_ETS)
+    has_measure = bool(flags & FLAG_MEAS)
+    if has_measure and (not is_env or ns < 2 or ns > 256 or ns % 2):
+        raise BadLength("invalid measured envelope header")
     # ---- 协议 §3.5 的三条坏帧禁令（缺一即错，一律抛 FrameError）------------
     #   ① bit5(ETS) 只许与 bit3(PACK12) 同现：只置 bit5 的帧长度无法确定；
     #   ② bit3 与 bit4 互斥：同时置位时"按 12 bit 解"与"按压缩流解"冲突；
@@ -683,7 +702,7 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
         # FMT 2 与 FMT 5 的长度规则相同（§3.5 第 1 条：bit5 不新增长度规则）。
         plen = (ns * 12 + 7) // 8
     else:
-        plen = ns * 2
+        plen = ns * 2 + (PREVIEW_MEASURE.size if has_measure else 0)
 
     total = HDR_LEN + plen + CRC_LEN
     if avail < total:
@@ -695,6 +714,15 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     if check_crc and got_crc != want_crc:
         raise BadCRC("crc got %04X want %04X" % (got_crc, want_crc))
 
+    measurement = None
+    if has_measure:
+        measurement = dict(zip(PREVIEW_FIELDS, PREVIEW_MEASURE.unpack_from(payload, 2 * ns)))
+        n = measurement["input_ns"]
+        if not 16 <= n <= 1024 or not measurement["fs"]:
+            raise BadLength("invalid measured envelope timebase")
+        if preview_buckets(n)[1] != ns // 2:
+            raise BadLength("invalid measured envelope bucket count")
+
     if is_rvz:
         values = rvz_decode(payload)          # 坏流抛 RvzError(-1..-5)
         encoding = "rvz"
@@ -703,7 +731,7 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
         # FMT 5 = PACK12|ETS：字节流与 FMT 2 逐位相同，只有"这是什么"不同（§3.8）。
         encoding = "pack12-ets" if is_ets else "pack12"
     else:
-        values = list(struct.unpack("<%dH" % ns, payload)) if ns else ()
+        values = list(struct.unpack_from("<%dH" % ns, payload)) if ns else ()
         encoding = "env" if is_env else "raw"
     return {
         "ver": ver,
@@ -718,6 +746,8 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
         "crc": got_crc,
         "crc_ok": got_crc == want_crc,
         "is_env": is_env,
+        "measurement": measurement,
+        **({"input_ns": measurement["input_ns"]} if has_measure else {}),
         "is_trigger": bool(flags & FLAG_TRIG),
         "is_overflow": bool(flags & FLAG_OVF),
         "is_pack12": is_pack12,

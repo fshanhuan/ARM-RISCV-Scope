@@ -34,6 +34,11 @@ class Device(scope.Transport):
         self.ch = 0
         self.seq = 0
         self.running = False
+        self.mode = 0
+        self.trg = 0
+        self.level = 2048
+        self.signal = True
+        self.live = instrument.fw_version(fw) >= (1, 18)
         self.pre = 2
         self.samples = []
         self.timeout_trigger = False
@@ -63,20 +68,30 @@ class Device(scope.Transport):
     def text(self, text):
         self.buffer.extend((text + "\n").encode("ascii"))
 
-    def wave(self, values, flags=0):
+    def wave(self, values, flags=0, measurement=None):
         encoding = "pack12" if flags & protocol.FLAG_PACK12 else "raw"
         self.buffer.extend(protocol.encode_frame(values, seq=self.seq, ch=self.ch,
-                                                 flags=flags, encoding=encoding))
+                                                 flags=flags, encoding=encoding, measurement=measurement))
         self.seq += 1
         if flags & protocol.FLAG_ENV:
             self.env_frames += 1
+
+    def measured_preview(self, triggered=False):
+        _, count = protocol.preview_buckets(self.n)
+        pairs = [code for _ in range(count) for code in (1000, 3000)]
+        engine = {None: 2, "arm": 1, "rv": 2, "bad": 3}.get(self.envrv, 0)
+        measurement = dict(min=1000, max=3000, mean_q4=32000, rms_q4=11312,
+                           fs=self.fs, f_mhz=1000000 if self.signal else 0,
+                           input_ns=self.n, engine=engine, measured_fs=1)
+        flags = protocol.FLAG_ENV | (protocol.FLAG_TRIG if triggered else 0)
+        self.wave(pairs, flags, measurement)
 
     def frozen_samples(self):
         """DEEPWIN 的可预测 12 位模式（固件 fn_deepwin 已归一化，帧里就是 0..4095）。"""
         return [(k * 7) & 0xFFF for k in range(self.rec_total)]
 
     def stat_line(self):
-        line = (f"# STAT fs={self.fs} fclk=36324288 ns={self.n} ch=0 trg=0 lvl=2048 "
+        line = (f"# STAT fs={self.fs} fclk=36324288 ns={self.n} ch={self.ch} trg={self.trg} lvl={self.level} "
                 f"period=312 env={self.env} fmt={self.fmt}")
         if instrument.fw_version(self.fw) >= (instrument.FW_REC_MAJOR, instrument.FW_REC_MINOR):
             line += " rec=%d/%d/%d/%d/%d" % (self.rec["armed"], self.rec["warm"],
@@ -112,7 +127,7 @@ class Device(scope.Transport):
         if cmd == "VER":
             # v1.16.0 固件配 core_v22（ENV_TASK 能力位）；老固件仍报 core_v21。
             bit = "core_v22" if instrument.fw_version(self.fw) >= (1, 16) else "core_v21"
-            self.text(f"# VER fw={self.fw} bit={bit}")
+            self.text(f"# VER fw={self.fw} bit={bit}" + (" live=1" if self.live else ""))
         elif cmd == "PLCHK":
             self.text("# PLCHK id=0x53434F50 ok=1")
         elif cmd == "STAT":
@@ -184,7 +199,9 @@ class Device(scope.Transport):
                 samples = self.frozen if self.frozen is not None else self.samples
                 self.deep_env(samples)
             else:
-                if self.env:
+                if self.env == 2:
+                    self.measured_preview()
+                elif self.env:
                     values = [((i * 7) & 0xFFF) << 4 for i in range(self.n)]
                     pairs = []
                     for i in range(0, len(values), 2):
@@ -213,13 +230,24 @@ class Device(scope.Transport):
             elif cmd == "ENV":
                 self.env = args[0]
             elif cmd == "PROD":
-                self.running = True
+                self.mode = args[0]
+                self.running = bool(self.mode)
+            elif cmd == "TRG":
+                self.trg = args[0]
+            elif cmd == "LVL":
+                self.level = args[0]
             self.text("# OK " + " ".join(map(str, (cmd, *args))))
         return True
 
     def read(self, _=0):
         if not self.buffer and self.running:
-            if self.env:
+            if self.env == 2:
+                triggered = self.mode >= 2 and self.signal and 1000 < self.level < 3000
+                if self.mode in (1, 3) or triggered:
+                    self.measured_preview(triggered)
+                    if self.mode == 4:
+                        self.running = False
+            elif self.env:
                 values = [((i * 7) & 0xFFF) << 4 for i in range(self.n)]
                 pairs = []
                 for i in range(0, len(values) - 1, 2):
@@ -339,10 +367,7 @@ class InstrumentTests(unittest.TestCase):
                 last_frame = win.frame
                 yield
                 self.assertIs(win.frame, last_frame)
-                win.frame_button.click()
-                while win.workflow:
-                    yield
-                self.assertIsNot(win.frame, last_frame)
+                self.assertFalse(win.frame_button.isEnabled())
                 win.pages.setCurrentIndex(1)
                 win.deep_trigger_button.click()
                 while win.workflow:
@@ -394,9 +419,10 @@ class InstrumentTests(unittest.TestCase):
             while win.frame is None:
                 yield
             self.assertTrue(win.frame["is_env"])
-            self.assertIn("包络预览", win.notice.text())
+            self.assertIn("包络预览", win.live_summary.text())
             for name in ("平均值", "RMS", "频率"):
-                self.assertEqual(win.readings[name].text(), "—")
+                self.assertNotEqual(win.readings[name].text(), "—")
+            win.trigger_mode.setCurrentIndex(win.trigger_mode.findData(0))
             win.env_preview.setChecked(False)
             while win.frame is None or win.frame["is_env"]:
                 yield
@@ -413,6 +439,8 @@ class InstrumentTests(unittest.TestCase):
             self.assertEqual(win.curve.xData[0], 0)
             win.timebase.setCurrentIndex(win.timebase.findData(.002))
             win.frame_button.click()
+            while not win.single_complete:
+                yield
             self.assertIsNot(win.frame, held)
             win.pages.setCurrentIndex(1)
             win.depth.setCurrentIndex(win.depth.findData(131072))
@@ -534,60 +562,80 @@ class InstrumentTests(unittest.TestCase):
 
         self.drive(args, scenario)
 
-    def test_env_preview_board(self):
-        board = Device(fw="1.15.0")
+    def test_measured_preview_autoset_and_single(self):
+        board = Device(fw="1.18.0")
 
         def scenario(win):
             while not win.board_ready:
                 yield
-            self.assertFalse(win.record_legacy)
-            self.assertTrue(win.env_preview.isChecked())
-            # 连接后按「默认开」补发 ENV 1（固件上电默认 ENV 0）。
-            self.assertIn(("ENV", 1), board.commands)
+            self.assertIn(("ENV", 2), board.commands)
+            win.auto_button.click()
+            while win.workflow or win.frame is None:
+                yield
+            self.assertEqual(win.trigger_mode.currentData(), instrument.AUTO_MODE)
+            self.assertEqual(board.level, 2000)
+            self.assertIn(("PROD", instrument.AUTO_MODE), board.commands)
+            self.assertTrue(win.frame["is_trigger"])
+            self.assertEqual(win.frame["measurement"]["mean_q4"], 32000)
+            self.assertNotEqual(win.readings["RMS"].text(), "—")
+            self.assertNotEqual(win.readings["频率"].text(), "—")
+            self.assertTrue(win.wave.getAxis("bottom").labelUnits == "s")
+            self.assertFalse(any(command == ("ENV", 0) for command in board.commands))
+
+            board.signal = False
+            end = time.monotonic() + 1
+            while win.trigger_activity != "free" and time.monotonic() < end:
+                yield
+            self.assertEqual(win.run_state.text(), "自动 · 自由刷新")
+            win.trigger_mode.setCurrentIndex(win.trigger_mode.findData(1))
+            while win.workflow:
+                yield
+            held = win.frame
+            yield
+            self.assertIs(win.frame, held)
+            self.assertEqual(win.run_state.text(), "等待触发")
+
+            win.frame_button.click()
+            while win.workflow:
+                yield
+            self.assertTrue(win.single_armed)
+            self.assertIs(win.frame, held)
             win.run_button.click()
             while win.workflow:
                 yield
-            self.assertIn(("ENV", 1), board.commands)
-            end = time.monotonic() + 5
-            while (win.frame is None or not win.frame.get("is_env")) and time.monotonic() < end:
+            self.assertFalse(win.single_armed)
+            self.assertFalse(win.running)
+
+            board.signal = True
+            win.frame_button.click()
+            while win.workflow or not win.single_complete:
                 yield
-            self.assertTrue(win.frame["is_env"])
-            for name in ("平均值", "RMS", "频率"):
-                self.assertEqual(win.readings[name].text(), "—")
-            self.assertIn("包络预览", win.notice.text())
-            self.assertIn("包络预览", win.live_summary.text())
-            # 关预览：必须发 ENV 0，随后恢复普通采样帧。
-            checkpoint = len(board.commands)
-            win.env_preview.setChecked(False)
-            while win.workflow:
-                yield
-            self.assertIn(("ENV", 0), board.commands[checkpoint:])
-            end = time.monotonic() + 5
-            while (win.frame is None or win.frame.get("is_env")) and time.monotonic() < end:
-                yield
-            self.assertFalse(win.frame["is_env"])
-            # 重新打开，切板端测量前必须自动发 ENV 0。
-            win.env_preview.setChecked(True)
-            while win.workflow:
-                yield
-            checkpoint = len(board.commands)
-            win.board_measurement("MEAS")
-            while win.workflow:
-                yield
-            sent = [c for c in board.commands[checkpoint:] if c[0] == "ENV"]
-            self.assertIn(("ENV", 0), sent)
-            self.assertIn(("ENV", 1), sent)
-            # sync_settings 用 STAT 的 env= 回填勾选。
-            board.env = 0
-            win.command_text.setText("STAT")
-            win.manual_command()
-            end = time.monotonic() + 5
-            while win.env_preview.isChecked() and time.monotonic() < end:
-                yield
-            self.assertFalse(win.env_preview.isChecked())
+            self.assertEqual(win.run_state.text(), "单次 · 已捕获")
+            self.assertFalse(win.running)
+            self.assertTrue(win.frame["is_trigger"])
+            held = win.frame
+            yield
+            self.assertIs(win.frame, held)
 
         self.drive(scope.parse_args([]), scenario, board)
-        self.assertTrue(board.closed)
+
+    def test_autoset_without_stable_frequency(self):
+        board = Device(fw="1.18.0")
+        board.signal = False
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            win.auto_button.click()
+            while win.workflow or win.frame is None:
+                yield
+            self.assertIn(("RATE", 256, 312), board.commands)
+            self.assertEqual(board.mode, 1)
+            self.assertEqual(win.trigger_mode.currentData(), 0)
+            self.assertEqual(win.readings["频率"].text(), "—")
+            self.assertNotEqual(win.readings["RMS"].text(), "—")
+
+        self.drive(scope.parse_args([]), scenario, board)
 
     def test_env_engine_rv_arm_bad(self):
         """v1.16.0：STAT envrv= 驱动「包络预览」旁的引擎标签（rv/arm/bad/unknown/ENV 0）。"""
@@ -644,27 +692,8 @@ class InstrumentTests(unittest.TestCase):
             self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
             self.assertIn("无法识别", win.env_engine_label.toolTip())
 
-            # ENV 0：STAT env=0/envrv=none，勾选被回填为关，标签「—」。
-            board.envrv = None
-            board.env = 0
-            stat()
-            end = time.monotonic() + 5
-            while win.env_preview.isChecked() and time.monotonic() < end:
-                yield
-            self.assertFalse(win.env_preview.isChecked())
-            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
-            self.assertNotIn("包络预览", win.run_status())
-
-            # 重新打开预览：ENV 1 后补查 STAT，标签自动回到 rv 文案。
-            board.env = 1
-            win.env_preview.setChecked(True)
-            while win.workflow:
-                yield
-            end = time.monotonic() + 5
-            while (win.env_engine_label.text() != "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
-                   and time.monotonic() < end):
-                yield
-            self.assertEqual(win.env_engine_label.text(), "包络引擎：RISC-V 软核 · 每帧与 ARM 核对")
+            # Diagnostic settings do not expose a raw preview switch.
+            self.assertFalse(win.env_preview.isVisible())
 
         self.drive(scope.parse_args([]), scenario, board)
         self.assertTrue(board.closed)
@@ -701,13 +730,11 @@ class InstrumentTests(unittest.TestCase):
         def scenario(win):
             while not win.board_ready:
                 yield
+            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
             win.run_button.click()
             while win.workflow:
                 yield
-            # 第一帧还没算完：STAT 仍报 none -> 标签先保持「—」，不提前吹成「软核」。
-            yield
-            self.assertEqual(win.env_engine_label.text(), "包络引擎：—")
-            # 看到 ENV 帧后，限流补查 STAT；固件此时报 rv -> 标签自动更新。
+            # 等待首帧后的 STAT。Qt 和串口调度可能在等待工作流时就处理首帧。
             end = time.monotonic() + 4
             while (win.env_engine_label.text() != "包络引擎：RISC-V 软核 · 每帧与 ARM 核对"
                    and time.monotonic() < end):

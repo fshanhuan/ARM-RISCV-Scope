@@ -415,7 +415,10 @@ static u32 g_bode_busy; /* 4 B  1 = BODE 扫频进行中（见 frame_grab 的 W7
 /* 产品构建：BODE 命令不存在，扫频永远不会发生 ⇒ W7 段的判据恒"不在扫"。 */
 #define BODE_BUSY() 0U
 #endif
-static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控（v2.1 起 2 还开块门控） */
+static u32 g_prod;      /* 0 stopped, 1 free, 2 normal, 3 auto, 4 single */
+static u32 g_last_preview_ms;
+static u32 g_preview_free;    /* Auto mode has temporarily opened the trigger gate. */
+static u32 g_preview_frozen;  /* A complete hardware block is ready to drain. */
 
 /* --- 1.4b v2.1：块门控影子（idx38.bit3 = ADC_CTL blk）---------------------
  * 为什么需要两个变量：
@@ -4927,9 +4930,9 @@ static u32 frame_grab(u32 want)
      *   帧起点等间隔，剩余偏移是**常量**（只让整幅视图旋转）。
      * ★ host 假模型没有时间基、按帧重填，所以 SCOPE_HOST_TEST 下保持原语义。 */
 #ifdef SCOPE_HOST_TEST
-    fifo_flush_stale();                  /* v2.4：先丢掉改配置前攒下的旧样本 */
+    if (g_preview_frozen == 0U) { fifo_flush_stale(); }
 #else
-    if (g_ets_busy == 0U) {
+    if ((g_ets_busy == 0U) && (g_preview_frozen == 0U)) {
         fifo_flush_stale();
     }
 #endif
@@ -5178,6 +5181,101 @@ static void frame_bin_rvz(u32 n, u8 flags)
 }
 #endif /* SCOPE_RVZIP_EN */
 
+static u32 frame_fs_hz(void);
+static u32 isqrt_u64(u64 v);
+
+#define PREVIEW_AUTO_WAIT_MS 200U
+
+/* Require consecutive, consistent periods with hysteresis. Frequencies too
+ * close to the sample rate are unsuitable for automatic timebase selection. */
+static u32 preview_frequency(u32 n, u32 fs, u32 mn, u32 mx)
+{
+    u32 i, last = 0U, shortest = 0xFFFFFFFFU, longest = 0U;
+    u32 periods = 0U, total = 0U;
+    u32 mid = (mn + mx) / 2U;
+    u32 band = (mx - mn) / 8U;
+    int armed = 0;
+
+    if (mx - mn < 12U) { return 0U; }
+    for (i = 1U; i < n; i++) {
+        u32 value = g_samp[i];
+        if ((u32)g_samp[i - 1U] <= mid - band) { armed = 1; }
+        if ((armed != 0) && (value >= mid + band)) {
+            if (last != 0U) {
+                u32 period = i - last;
+                if (period < shortest) { shortest = period; }
+                if (period > longest) { longest = period; }
+                total += period;
+                periods++;
+            }
+            last = i;
+            armed = 0;
+        }
+    }
+    if ((periods < 2U) || (shortest < 4U) ||
+        (longest - shortest > 1U + shortest / 8U)) { return 0U; }
+    return (u32)(((u64)fs * 1000ULL * periods + total / 2U) / total);
+}
+
+/* ENV 2 has uniform bucket spacing with a possibly shorter last bucket.
+ * The final bucket includes the tail. Every bucket spans at least two
+ * samples, and measurements use all n samples. */
+static void frame_bin_measured_env(u32 n, u8 flags)
+{
+    u32 i, p, sum = 0U, mn = SCOPE_ADC_MASK, mx = 0U;
+    u64 sum2 = 0ULL;
+    u32 fs = frame_fs_hz();
+    u32 step = (n + SCOPE_ENV_PAIRS - 1U) / SCOPE_ENV_PAIRS;
+    u32 pairs, f_mhz;
+    u64 variance_q8;
+
+    if (step < 2U) { step = 2U; }
+    pairs = (n + step - 1U) / step;
+    if ((n % step) == 1U) { pairs--; }   /* Merge an isolated tail sample into the last bucket. */
+    if ((n >= 2U * SCOPE_ENV_PAIRS) && ((n % SCOPE_ENV_PAIRS) == 0U)) {
+        env_build(g_samp, n);
+        envrv_finish();
+    } else {
+        g_envrv_state = (u8)ENVRV_ARM;
+        for (p = 0U; p < pairs; p++) {
+            u32 end = (p + 1U) * step;
+            u16 low = 0xFFFFU, high = 0U;
+            if (p + 1U == pairs) { end = n; }
+            for (i = p * step; i < end; i++) {
+                u16 v = g_samp[i];
+                if (v < low) { low = v; }
+                if (v > high) { high = v; }
+            }
+            g_env[2U * p] = low;
+            g_env[2U * p + 1U] = high;
+        }
+    }
+
+    for (i = 0U; i < n; i++) {
+        u32 v = g_samp[i];
+        if (v < mn) { mn = v; }
+        if (v > mx) { mx = v; }
+        sum += v;
+        sum2 += v * v;
+    }
+    variance_q8 = ((sum2 * n - (u64)sum * sum) * 256ULL) / ((u64)n * n);
+    f_mhz = preview_frequency(n, fs, mn, mx);
+    bin_begin(2U * pairs, (u8)(flags | SCOPE_FLAG_ENV | SCOPE_FLAG_MEAS));
+    for (i = 0U; i < 2U * pairs; i++) { tx_u16(g_env[i]); }
+    tx_u16((u16)mn);
+    tx_u16((u16)mx);
+    tx_u16((u16)(((u64)sum * 16U + n / 2U) / n));
+    tx_u16((u16)isqrt_u64(variance_q8));
+    tx_u32(fs);
+    tx_u32(f_mhz);
+    tx_u16((u16)n);
+    tx_byte_crc(g_envrv_state);
+    tx_byte_crc((u8)(g_fclk_meas != 0U));
+    bin_end();
+    g_samples += n;
+    g_frames++;
+}
+
 /* 取一帧并按当前档发出去。trig_only=1 时只发"触发帧"（PROD 2 用）。
  * 返回 0 = 已发（或按触发门控刻意跳过），<0 = 错误码的相反数。 */
 static int frame_send(int trig_only)
@@ -5189,13 +5287,15 @@ static int frame_send(int trig_only)
     /* v2.1 块模式（PROD 2）：每帧前 GCTL.RESET 重新武装一块。
      * RTL 语义：blk=1 时只填 frame_ns 个样本就停写，直到 acq_reset；RESET 不动
      * run/blk，只清 FIFO/帧内位置。所以"一帧 = 一个块"在这里是逐帧成立的。 */
-    if (g_blk_mode != 0U) { mmio_wr(IDX_GCTL, GCTL_RESET); }
+    if ((g_blk_mode != 0U) && (g_preview_frozen == 0U)) { mmio_wr(IDX_GCTL, GCTL_RESET); }
 
     /* ★ v1.16.0：g_env_req 是"这一帧是预览包络帧"的唯一标志 —— **只有** frame_send
      * 的 ENV 路径置位，frame_grab 只认它。MEAS/FFT/BODE/ETS/deep 直接调 frame_grab，
      * 这个标志恒 0 ⇒ 即使 `ENV 1` 开着，它们也不 arm tap、不发 task 4（非预览
      * 调用者不得启用软核包络）。取完帧立刻清掉，失败路径也不会把它留到下一帧。 */
-    g_env_req = (g_env_on != 0U) ? 1U : 0U;
+    g_env_req = ((g_env_on == 1U) ||
+                 ((g_env_on == 2U) && (g_ns >= 2U * SCOPE_ENV_PAIRS)
+                  && ((g_ns % SCOPE_ENV_PAIRS) == 0U))) ? 1U : 0U;
     n = frame_grab(g_ns);                 /* v2: 取帧 + pst/alm/cnt64 观察（§10b） */
     g_env_req = 0U;
 
@@ -5203,7 +5303,7 @@ static int frame_send(int trig_only)
     if (trig_only != 0) {
         if (trig_fired == 0) { return 0; }               /* 没触发：这一帧不发 */
         flags |= SCOPE_FLAG_TRIG;
-    } else if (g_trg_en != 0U) {
+    } else if ((g_trg_en != 0U) && (g_preview_free == 0U)) {
         if (trig_fired != 0) { flags |= SCOPE_FLAG_TRIG; }
     }
 
@@ -5212,7 +5312,10 @@ static int frame_send(int trig_only)
     if (n == 0U) {
         return -(int)ERR_TIMEOUT;                        /* 一个样本都没有 */
     }
-    if (n < g_ns) { g_short++; }                         /* 短帧：照发，但记一笔 */
+    if (n < g_ns) {
+        g_short++;
+        if (g_env_on == 2U) { return -(int)ERR_TIMEOUT; }
+    }
 
     /* gap 的锚点：**发送开始**时刻 + 本帧字节数（见 §10b frame_note_tx）。
      * ★ 先 tick_poll() 把上一帧/上一条命令攒下的时间账结平：`g_ms` 只在 tick_poll
@@ -5223,7 +5326,10 @@ static int frame_send(int trig_only)
     t0 = g_ms;
     b0 = g_tx_bytes_all;
 
-    if (g_env_on != 0U) {
+    if (g_env_on == 2U) {
+        g_fmt_eff = 1U;
+        frame_bin_measured_env(n, flags);
+    } else if (g_env_on == 1U) {
         /* 包络帧只有 LE16 一种宽度（协议 §3.2）：FMT 2/3/5 在 ENV 1 下一律按 FMT 1
          * 的二进制包络发（不是 CSV），**g_fmt_eff 记 1** —— STAT 的 fmt= 会把这次
          * 回落如实报出来（判据要看的是"这一帧到底按哪档编的"，不是"请求过什么"）。 */
@@ -6078,7 +6184,7 @@ static const struct cmd CMDS[] = {
     { "PLCLK", -1, "FCLK0/SLCR clk/act/div/sel [+ TICK <ms>]", fn_plclk },
     { "RATE", -1, "<1..256> [104|312] divider + sample period", fn_rate },
     { "NS",    1, "<16..1024> samples per frame",             fn_ns   },
-    { "ENV",   1, "<0|1> preview envelope (128 min/max pairs = 256 values)", fn_env },
+    { "ENV",   1, "<0|1|2> off/envelope/envelope with measurements", fn_env },
     { "CH",    1, "<0|1|2> input channel",                    fn_ch   },
     { "LVL",  -1, "<0..4095> [margin] [0|1] trig/alarm level", fn_lvl },
     { "TRG",  -1, "[0|1] [R|F] trigger on/off, edge",         fn_trg  },
@@ -6098,7 +6204,7 @@ static const struct cmd CMDS[] = {
      * 而且它们共用同一份记录状态（§1.4c）。 */
     { "REC",  -1, "<0..127> [t] [w] arm deep record (t=real trigger, w=block)", fn_rec },
     { "DEEPWIN", -1, "<start> <len 16..8192> read a window of the frozen record", fn_deepwin },
-    { "PROD", -1, "<0|1|2> frames; 2 = trig + block gating",  fn_prod },
+    { "PROD", -1, "<0..4> stop/free/normal/auto/single",  fn_prod },
     /* ★ v1.12.0（T5）：冻结区命令在**产品极简构建**里整行不编（输入它们 = 404
      *   no_such_cmd，与 RVLOAD 在 v1.10.0 的处理同一种做法）；HELP 也随之只列
      *   产品真正有的命令。测试构建（-Host）不带任何产品开关 ⇒ 21 条原样保留。 */
@@ -6166,6 +6272,7 @@ static int fn_ver(int argc, char **argv)
     uart_puts(SCOPE_BIT_TAG);
     uart_puts(" xdc=");
     uart_puts(SCOPE_XDC_VER);
+    uart_puts(" live=1");
     uart_nl();
     return 0;
 }
@@ -6621,7 +6728,7 @@ static int fn_ns(int argc, char **argv)
     uart_nl();
     return 0;
 }/* -------------------------------- 11.5 ENV / FMT ------------------------- */
-/* FMT <0..6> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
+/* FMT <0..6> / ENV <0..2>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
  * 仍是 21 条 + 3 别名 —— 见 docs/协议_v1.md §2.4）。
  * ★ v3.3（W1）：FMT 的参数域从 0|1 扩到 0..3，**0/1 的语义一个字都没变**：
  *     0 = CSV 档          1 = 二进制 LE16（老档，逐点 2 B）
@@ -6629,7 +6736,7 @@ static int fn_ns(int argc, char **argv)
  *     3 = RVZ-v1 压缩流（需要 W7 位流 + 本帧 rvz=ok；否则自动回落 2）
  * ★ v3.4（W4）：4 = 深存储记录；★ v3.5（W5A）：5 = ETS 放大视图 —— 4/5 都只对
  *   `CAP` 有意义，`PRE`/`PROD`/`ENV 1` 下一律回落 FMT 1（见 frame_send）。
- *   ENV 仍然只收 0|1（"包络"是正交开关，不是格式档；ENV 1 时 FMT 2/3/5 按 FMT 1
+ *   ENV 2 用二进制包络与同帧测量；ENV 1 时 FMT 2/3/5 按 FMT 1
  *   的二进制包络发，见 frame_send 的注释）。
  * ★ v3.11（J1）：6 = 全深度包络（2 帧 ENV + 收尾行，见 §3.10）。它**不看 ENV**：
  *   输出本来就是包络，没有"非包络版"可回落 —— 与 4/5 的区别写在这里免得下次照抄错。
@@ -6640,9 +6747,9 @@ static int fn_env(int argc, char **argv)
     u32 v, vmax;
     int is_fmt = str_eq(argv[0], "FMT");
 
-    vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 1U;
+    vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 2U;
     if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > vmax)) {
-        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..6)" : "bad_arg (ENV 0|1)");
+        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..6)" : "bad_arg (ENV 0|1|2)");
 
         return ERR_BAD_ARG;
     }
@@ -6666,7 +6773,11 @@ static int fn_env(int argc, char **argv)
         uart_put_u32(v);
         uart_nl();
     } else {
-        g_env_on = v;                  /* 1 = 每帧 256 对 MIN/MAX 预览 */
+        if ((g_prod != 0U) && (g_env_on == 2U) && (v != 2U)) {
+            err_reply(ERR_BAD_ARG, "STOP before changing ENV during measured preview");
+            return ERR_BAD_ARG;
+        }
+        g_env_on = v;                  /* 1 = legacy envelope, 2 = envelope + measurements */
         /* ★ v1.16.0：`ENV 0` 写后 envrv 回 none（"预览包络不再是个事"）。
          * `ENV 1` 不重置：留着上一次 ENV 帧的结论，直到下一个 ENV 帧结束按
          * 结果（arm/rv/bad）覆写 —— 命令本身不跑软核，不产生新结论。 */
@@ -8155,7 +8266,7 @@ static int fn_deepwin(int argc, char **argv)
  *     · 对齐 (b) = 0–3 个/帧（≤765）：ets_align_start 把 residue 凑成 p=4 的倍数，
  *       于是 (a)+(b) 被量化成恒定 24 ⇒ 267240 三次逐位相同（溢出 0）。
  * ========================================================================== */
-static u32 isqrt_u64(u64 v);       /* 定义在 §11.11 的 FFT 段；这里先声明 */
+
 
 static int ets_capture(void)
 {
@@ -8510,6 +8621,10 @@ static int fn_prod(int argc, char **argv)
     int is_stop = str_eq(argv[0], "STOP");
 
     if (is_stop != 0) {
+        if (g_preview_free != 0U) {
+            g_preview_free = 0U;
+            trig_flush();
+        }
         g_prod = 0U;
         g_run  = 0U;
         blk_off();                        /* STOP：块门控回 0 */
@@ -8544,27 +8659,36 @@ static int fn_prod(int argc, char **argv)
     }
 
     if (argc < 2) {
-        err_reply(ERR_ARITY, "usage: PROD 0|1|2  (or STOP)");
+        err_reply(ERR_ARITY, "usage: PROD 0..4 (or STOP)");
         return ERR_ARITY;
     }
-    if ((parse_u32(argv[1], &v) != 0) || (v > 2U)) {
-        err_reply(ERR_BAD_ARG, "bad_arg (PROD 0|1|2)");
+    if ((parse_u32(argv[1], &v) != 0) || (v > 4U)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (PROD 0..4)");
         return ERR_BAD_ARG;
     }
     /* ★ A16（v1.0.0）：PROD 2 = 触发门控 + 块门控。TRG 0 时硬件根本不产生触发，
      * 帧永远等不到 ⇒ 与其回 OK 让人以为在跑，不如当场说清"缺前置条件"。
      * 400 而不是 503：这不是超时，是命令组合不成立（参数/状态错）。 */
-    if ((v == 2U) && (g_trg_en == 0U)) {
-        err_reply(ERR_BAD_ARG, "trig off (PROD 2 needs TRG 1)");
+    if ((v >= 2U) && (g_trg_en == 0U)) {
+        err_reply(ERR_BAD_ARG, "trig off (PROD 2..4 need TRG 1)");
         return ERR_BAD_ARG;
     }
+    if ((v >= 3U) && ((g_env_on != 2U) || (g_rec_armed != 0U))) {
+        err_reply(ERR_BAD_ARG, "PROD 3..4 need ENV 2 and no armed deep recording");
+        return ERR_BAD_ARG;
+    }
+    if (g_preview_free != 0U) {
+        g_preview_free = 0U;
+        trig_flush();
+    }
     g_prod = v;
+    g_last_preview_ms = g_ms;
     g_run  = (v != 0U) ? 1U : 0U;
     g_last_frame_ms = g_ms;
     /* ★ A7③：PROD 的**起始**也作废一次窗口（同上；出帧期间不测）。 */
     g_fs_win_on  = 0U;
     g_fs_prev_hw = 0U;
-    if (v == 2U) {
+    if ((v >= 2U) || ((v == 1U) && (g_env_on == 2U) && (g_rec_armed == 0U))) {
         blk_arm();                        /* 块模式：RESET → 0xB → RUN（顺序见上） */
     } else {
         blk_off();                        /* PROD 0|1：块门控回 0 */
@@ -11153,18 +11277,60 @@ static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
 }
 
 /* 家务：实测 fshw/fclk、连续出帧、邮箱空提示、看门狗。全按毫秒节拍做，不忙等。 */
+/* Wait on a hardware block without spinning on an empty FIFO. Auto opens
+ * the sample gate for one block after a trigger timeout, then rearms it. */
+static void measured_preview_poll(void)
+{
+    u32 mode = g_prod;
+    u32 level = mmio_rd(IDX_ADC_LVL);
+    u32 seq;
+
+    if (level < g_ns) {
+        if ((mode == 3U) && (g_preview_free == 0U) &&
+            ((mmio_rd(IDX_TRIG_ST) & 1U) == 0U) &&
+            (elapsed_ms(g_last_preview_ms) >= PREVIEW_AUTO_WAIT_MS)) {
+            mmio_wr(IDX_TRIG_CTL, TRIG_CLR);
+            g_preview_free = 1U;
+            blk_arm();
+        }
+        return;
+    }
+    if (elapsed_ms(g_last_frame_ms) < 40U) { return; }
+    g_last_frame_ms = g_ms;
+    seq = g_seq;
+    g_preview_frozen = 1U;
+    (void)frame_send((mode >= 2U) && (g_preview_free == 0U));
+    g_preview_frozen = 0U;
+    if (g_preview_free != 0U) {
+        g_preview_free = 0U;
+        trig_flush();
+    }
+    g_last_preview_ms = g_ms;
+    if ((mode == 4U) && (g_seq != seq)) {
+        g_prod = 0U;
+        g_run = 0U;
+        blk_off();
+        mmio_wr(IDX_GCTL, GCTL_STOP);
+    } else {
+        blk_arm();
+    }
+}
+
 static void housekeeping(void)
 {
     fs_meas_poll();          /* 实测 fshw/fclk：≥500 ms 窗口 / 600 ms 节流 / 不阻塞 */
     /* v2：duty 窗口在 tick_poll() 里推进（每 1 ms 一次），这里不再重复调用。 */
 
-    if (g_prod != 0U) {
+    if ((g_prod != 0U) && (g_env_on == 2U) &&
+        (g_blk_mode != 0U) && (g_rec_armed == 0U)) {
+        measured_preview_poll();
+    } else if (g_prod != 0U) {
         /* 限速：包络 40 ms（≈22 fps），全速档让 UART 的阻塞自然限速 */
         u32 period = (g_env_on != 0U) ? 40U : 1U;
 
         if (elapsed_ms(g_last_frame_ms) >= period) {
             g_last_frame_ms = g_ms;
-            (void)frame_send((g_prod == 2U) ? 1 : 0);
+            (void)frame_send((g_prod >= 2U) ? 1 : 0);
         }
     } else if ((g_fmt == 0U) && (elapsed_ms(g_last_hint_ms) >= SCOPE_HINT_MS)) {
         /* 邮箱空提示：只在 CSV 档且没在出帧时打，免得把二进制流搅浑 */
@@ -11879,7 +12045,7 @@ int main(void)
      *   ② flags.bit3(PACK12)=1、bit4(RVZ)=0、ns 字段仍是 1024（不是字节数）；
      *   ③ payload 按 LSB-first 解回来逐点等于刚发出去的 g_samp；
      *   ④ CRC16 仍覆盖 ver..payload 末尾（帧尾两字节自洽）。
-     * 另外两条钉参数域：FMT 7 / ENV 2 都必须 400（FMT 扩到 0..6，ENV 仍 0|1）。
+     * 另外两条钉参数域：FMT 7 / ENV 3 都必须 400（FMT 0..6，ENV 0..2）。
      * ====================================================================== */
     hsend("NS 1024");
     hsend("ENV 0");
@@ -11924,8 +12090,8 @@ int main(void)
     }
     hsend("FMT 7");
     bad += hcheck("W1 FMT 7 rejected (domain is 0..6)", g_last_rc == (u32)ERR_BAD_ARG);
-    hsend("ENV 2");
-    bad += hcheck("W1 ENV 2 still rejected (domain stays 0|1)",
+    hsend("ENV 3");
+    bad += hcheck("ENV 3 rejected (domain 0..2)",
                   g_last_rc == (u32)ERR_BAD_ARG);
     hsend("FMT 1");
     hsend("NS 512");                     /* 还原成下一段假设的 512 点 */
@@ -16217,6 +16383,32 @@ int main(void)
     }
 
     housekeeping();
+
+    {
+        u32 i, meta, hz;
+        for (i = 0U; i < 1024U; i++) {
+            g_samp[i] = (u16)(((i % 32U) < 16U) ? 3900U : 3100U);
+        }
+        host_out_reset();
+        g_envrv_got = 0U;
+        frame_bin_measured_env(1024U, 0U);
+        meta = 11U + 512U;
+        hz = (u32)(u8)g_out[meta + 12U] | ((u32)(u8)g_out[meta + 13U] << 8)
+           | ((u32)(u8)g_out[meta + 14U] << 16) | ((u32)(u8)g_out[meta + 15U] << 24);
+        bad += hcheck("measured preview: envelope + same-frame RMS and period",
+                      (g_tx_bytes == 545U) && (((u8)g_out[10] & 0x41U) == 0x41U)
+                      && ((u8)g_out[meta + 6U] == 0U) && ((u8)g_out[meta + 7U] == 25U)
+                      && (hz == (frame_fs_hz() * 1000U + 16U) / 32U));
+
+        g_samp[232] = 4095U;
+        host_out_reset();
+        frame_bin_measured_env(233U, 0U);
+        meta = 11U + 464U;
+        bad += hcheck("measured preview: partial final bucket preserves the last sample",
+                      (g_tx_bytes == 497U)
+                      && ((u8)g_out[meta - 2U] == 0xFFU) && ((u8)g_out[meta - 1U] == 0x0FU)
+                      && ((u8)g_out[meta + 16U] == 233U));
+    }
 
     printf("== %s (%d failure(s)) ==\n", (bad == 0) ? "PASS" : "FAIL", bad);
     return (bad == 0) ? 0 : 1;

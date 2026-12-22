@@ -3,6 +3,8 @@
 from collections import deque
 import time
 
+import protocol
+
 
 def view_classes(pg, QtCore, QtGui, QtWidgets):
     import numpy as np
@@ -123,7 +125,10 @@ def view_classes(pg, QtCore, QtGui, QtWidgets):
                 bins = len(frame["values"]) // 2
                 ns = frame.get("input_ns", self.input_ns)
                 # Firmware repeats samples for NS < 128. Never invent bucket timing.
-                step = (ns // bins) / fs if ns and bins and ns >= bins else None
+                if frame.get("measurement"):
+                    step = protocol.preview_buckets(ns)[0] / fs
+                else:
+                    step = (ns // bins) / fs if ns and bins and ns >= bins else None
             self.accepted += 1
             self.history.append((frame, fs, self.frame_timebase, time.time(), self.elapsed(), step))
             self.history_button.setEnabled(True)

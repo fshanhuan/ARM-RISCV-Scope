@@ -1087,6 +1087,7 @@ typedef signed long long   s64;
  *   好处：老的 PC 解码器（tools/protocol.py 的 decode_frame，只认 bit0/3/4）
  *   拿到 bit5 会忽略它、按 PACK12 正常解出 1024 个值 —— 一个字节都不用改。
  * 互斥：bit5 不许与 bit0（ENV）、bit4（RVZ）同时出现；bit5=1 而 bit3=0 是坏帧。 */
+#define SCOPE_FLAG_MEAS   0x40U     /* ENV 2: board measurements after the envelope */
 #define SCOPE_FLAG_ETS    0x20U     /* bit5 ETS 重建视图（FMT 5，只与 bit3 同现） */
 
 /* FMT 的合法档位：0=CSV，1=二进制 LE16（老档），2=二进制 12 bit 打包，3=RVZ 压缩，

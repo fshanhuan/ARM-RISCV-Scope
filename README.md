@@ -2,7 +2,7 @@
 
 **把 EES-331（Zynq-7020）开发板变成一台由 Windows 操作的开源数字示波器与触发记录仪。**
 
-在电脑上实时查看外部信号，用边沿触发捕获事件，放大查看触发前后的原始样点，并把波形保存为 CSV 或截图。没有板卡也能试用模拟波形和回放真板抓包。
+在电脑上实时查看板端包络与同帧测量值，一键设置时基和触发。用单次捕获冻结波形，或在深记录里查看触发前后的原始样点，再保存 CSV 或截图。没有板卡也能试用模拟波形和回放真板抓包。
 
 [**下载 Windows 安装包**](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.16.0/EES331-Scope-Setup-1.16.0-x64.exe) ·
 [板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/tag/v1.16.0) ·
@@ -11,14 +11,14 @@
 
 ![EES331 Scope 示波器界面，显示实时波形、采集设置和测量读数](figures/scope/oscilloscope.png)
 
-*PC v1.17.2 实际界面，信号由模拟演示生成。*
+*v1.18.0 真板界面，CH 0 的约 1 kHz 回环波形已通过单次触发捕获。*
 
 ## 用 Scope 做什么
 
 | 场景 | 操作 |
 | --- | --- |
-| **观察实时波形** | 调节时基、垂直刻度和边沿触发，连续预览或抓取一帧。长时间观察可用余辉、彩色密度或最小值／最大值包络。 |
-| **测量与分析** | 用游标读时间差和幅度差。普通采样帧可查看频率、峰峰值、平均值、交流 RMS 和 FFT 频谱。 |
+| **观察实时波形** | 一键设置时基、垂直刻度和边沿触发，也支持手动调节、Auto／Normal 连续预览和 Single 单次捕获。 |
+| **测量与分析** | 查看 ARM 随包络回传的频率、峰峰值、平均值、交流 RMS 和采样率。支持游标测时间差和板端 FFT 摘要。 |
 | **捕获偶发事件** | 武装一次触发记录，查看触发前后的整段包络，再拖动选区回读原始样点。也可设置连续触发记录。 |
 | **回看与导出** | 沿时间轴浏览当前会话最近 500 帧，或打开保存的 `.bin` 抓包。可导出 CSV、截图或深记录的当前选区。 |
 
@@ -30,7 +30,7 @@
 2. 从开始菜单打开「EES331 示波器」，选择「模拟演示」。也可以选择「回放原始抓包」，打开仓库里的[真板抓包样例](diag/fixtures/live_20261130_104518.bin)。
 3. 在「示波器」页试用时基、游标和频谱，切到「深记录」页试用触发记录。
 
-GitHub Releases 提供 **PC v1.16.0** 安装包。下面的源码运行方式可体验 `scope-v1` 上的 **PC v1.17.2**，包括余辉、彩色密度和历史时间轴。[版本记录](CHANGELOG.md)
+上述下载链接对应 **v1.16.0**。下面的方式可从 `scope-v1` 源码运行 **v1.18.0**。真板实时测量、自动设置和单次捕获需要配套的新固件。[版本记录](CHANGELOG.md)
 
 <details>
 <summary>从源码运行 Windows 上位机</summary>
@@ -49,6 +49,16 @@ py -3.12 tools/scope_desktop.py --sim
 ### 连接板卡
 
 准备 EES-331、USB-JTAG、控制台串口和 Vivado 2025.2 的 XSDB。解压[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.16.0/ees331-scope-v1.16.0-win.zip)，从上位机选择「USB-JTAG 与串口」、对应的 COM 口和 XSDB 路径。需要冷启动时，勾选「FPGA 未配置时自动下载」并指定解压后的发布目录。板卡在线后点「运行」。[上板步骤](docs/QUICKSTART.md) · [连接说明](tools/windows/UserGuide.txt)
+
+### 构建 v1.18.0 固件
+
+```powershell
+powershell -File scripts/build_fw.ps1 -ProdMin -FwVer 1.18.0 -BitTag core_v23
+```
+
+使用 `core_v23` 位流、配套的 `ps7_init.tcl` 和新生成的 `sw/build/v1/scope_v1.elf` 启动板卡。
+新固件通过 `VER live=1` 声明实时测量能力。示波器页用 `ENV 2` 接收包络与同帧读数。深记录仍可按需读取原始窗口。
+[实时测量协议](docs/协议_v1.md#v1180-实时测量扩展)
 
 ## 触发记录
 
@@ -71,7 +81,7 @@ XADC 输入通道采用轮询，当前验证接线使用 **AD11（CH 0）**。�
 
 ## 工程文档
 
-FPGA 负责采样、触发和深存储，ARM 固件负责板卡控制与数据传输，片上 RISC-V 软核参与包络计算，Qt 上位机负责显示、测量、回放和导出。
+FPGA 负责采样、触发和深存储。ARM 固件负责板卡控制、测量与数据传输，片上 RISC-V 软核参与包络计算。Qt 上位机根据测量结果调整采集参数，负责显示、回放和导出。
 
 [文档索引](docs/README.md) · [接口规格](SPEC.md) · [位流与构建清单](docs/位流与构建清单.md) · [原 RISC-V SoC 工程](https://github.com/fshanhuan/ARM-RISCV-Scope/tree/main)
 

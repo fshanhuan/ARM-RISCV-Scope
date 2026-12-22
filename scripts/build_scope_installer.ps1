@@ -74,9 +74,10 @@ try {
         throw 'Cannot read APP_VERSION from scope_desktop.py.'
     }
     $icon = Join-Path $packaging 'ees331.ico'
+    $assets = Join-Path $root 'tools\assets'
     $appDist = Join-Path $build 'pyinstaller-dist'
     Invoke-Checked $py @('-m', 'PyInstaller', '--noconfirm', '--onedir', '--windowed', '--noupx',
-                         '--name', 'EES331-Scope', '--icon', $icon, '--add-data', "$icon;windows",
+                         '--name', 'EES331-Scope', '--icon', $icon, '--add-data', "$icon;windows", '--add-data', "$assets;assets",
                          '--exclude-module', 'PyQt5', '--exclude-module', 'PyQt6',
                          '--exclude-module', 'PySide2', '--distpath', $appDist,
                          '--workpath', (Join-Path $build 'pyinstaller-work'), '--specpath', $build,

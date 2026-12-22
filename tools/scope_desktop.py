@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 
+from instrument_theme import ASSETS, STYLE
 import scope_serial as scope
 
 
@@ -15,7 +16,7 @@ APP_NAME = "EES331 示波器"
 # 从上位机 v1.17.0 起独立编号，板端能力仍依据固件实际回复判断。
 # 安装包文件名（scripts\build_scope_installer.ps1 -> EES331-Scope-Setup-<APP_VERSION>-x64.exe）
 # 和 app.setApplicationVersion() 都从这里读，别在别处再写一份版本串。
-APP_VERSION = "1.17.2"
+APP_VERSION = "1.18.0"
 ICON = Path(__file__).with_name("windows") / "ees331.ico"
 
 
@@ -50,14 +51,22 @@ def create_source_dialog(settings):
             self.settings = settings
             self.session = None
             self.setWindowTitle(APP_NAME)
+            self.setStyleSheet(STYLE)
             self.resize(610, 350)
             layout = QtWidgets.QVBoxLayout(self)
             layout.setContentsMargins(28, 24, 28, 24)
             layout.setSpacing(16)
 
             title = QtWidgets.QLabel(APP_NAME)
-            title.setStyleSheet("font-size: 25px; font-weight: 600;")
-            layout.addWidget(title)
+            title.setObjectName("product")
+            title_row = QtWidgets.QHBoxLayout()
+            mascot = QtWidgets.QLabel()
+            mascot.setPixmap(QtGui.QPixmap(str(ASSETS / "otter.png")).scaled(
+                46, 46, QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation))
+            title_row.addWidget(mascot)
+            title_row.addWidget(title, 1)
+            layout.addLayout(title_row)
 
             self.form = QtWidgets.QFormLayout()
             self.form.setHorizontalSpacing(18)
@@ -121,6 +130,7 @@ def create_source_dialog(settings):
 
             buttons = QtWidgets.QDialogButtonBox()
             self.start_button = buttons.addButton("开始演示", QtWidgets.QDialogButtonBox.AcceptRole)
+            self.start_button.setObjectName("primary")
             self.start_button.setDefault(True)
             buttons.addButton("退出", QtWidgets.QDialogButtonBox.RejectRole)
             buttons.accepted.connect(self._start)

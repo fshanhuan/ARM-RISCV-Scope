@@ -1323,9 +1323,14 @@ def write_csv(path, frames, meta=None, fs=FS_HW):
         lines.append("# meta_src=%s" % meta["meta_src"])
     lines.append("# frames=%d bad_frames=%d protocol=v1"
                  % (len(frames), meta.get("bad_frames", 0)))
-    lines.append("# 值域 0..4095 LSB；t_us = idx * 1e6/fs")
+    lines.append("# 值域 0..4095 LSB；t_us 是样点或包络桶起点时间")
     if mixed:
         lines.append("# 注意：本次捕获同时含普通帧与包络帧，采用长表 role=raw/min/max")
+    for frame in frames:
+        measurement = frame.get("measurement")
+        if measurement:
+            lines.append("# measurement seq=%s %s" % (
+                frame["seq"], " ".join("%s=%s" % item for item in measurement.items())))
     if fmt == "raw":
         lines.append("seq,idx,t_us,adc")
     elif fmt == "env":
@@ -1337,6 +1342,10 @@ def write_csv(path, frames, meta=None, fs=FS_HW):
     for frame in frames:
         seq = frame["seq"]
         vals = frame["values"]
+        measurement = frame.get("measurement")
+        bucket_dt = d
+        if measurement:
+            bucket_dt = protocol.preview_buckets(measurement["input_ns"])[0] * dt_us(measurement["fs"])
         if fmt == "raw":
             for i, v in enumerate(vals):
                 lines.append("%d,%d,%.6f,%d" % (seq, i, i * d, v))
@@ -1347,7 +1356,7 @@ def write_csv(path, frames, meta=None, fs=FS_HW):
             except ValueError:
                 continue
             for b in range(len(mins)):
-                lines.append("%d,%d,%.6f,%d,%d" % (seq, b, b * d, mins[b], maxs[b]))
+                lines.append("%d,%d,%.6f,%d,%d" % (seq, b, b * bucket_dt, mins[b], maxs[b]))
                 rows += 1
         else:
             if frame.get("is_env"):
@@ -1356,8 +1365,8 @@ def write_csv(path, frames, meta=None, fs=FS_HW):
                 except ValueError:
                     continue
                 for b in range(len(mins)):
-                    lines.append("%d,%d,%.6f,%d,min" % (seq, b, b * d, mins[b]))
-                    lines.append("%d,%d,%.6f,%d,max" % (seq, b, b * d, maxs[b]))
+                    lines.append("%d,%d,%.6f,%d,min" % (seq, b, b * bucket_dt, mins[b]))
+                    lines.append("%d,%d,%.6f,%d,max" % (seq, b, b * bucket_dt, maxs[b]))
                     rows += 2
             else:
                 for i, v in enumerate(vals):

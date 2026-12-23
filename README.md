@@ -1,88 +1,66 @@
-# EES331 Scope · 基于 ARM 与 RISC-V 软核的示波器
+# EES331 Scope｜数字示波器与触发记录仪
 
-**把 EES-331（Zynq-7020）开发板变成一台由 Windows 操作的开源数字示波器与触发记录仪。**
+**用 EES-331（Zynq-7020）开发板采集信号，在 Windows 上看波形、测频谱、回查触发前后。**
 
-在电脑上实时查看板端包络与同帧测量值，一键设置时基和触发。用单次捕获冻结波形，或在深记录里查看触发前后的原始样点，再保存 CSV 或截图。没有板卡也能试用模拟波形和回放真板抓包。
+EES331 Scope 支持实时波形、板端同帧测量与 FFT，以及最多 **131,072 点**的触发记录。接上板卡可直接测量，也可以先用模拟信号或真板抓包体验上位机。
 
 [**下载 Windows 安装包**](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Scope-Setup-1.19.0-x64.exe) ·
-[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Board-1.19.0.zip) ·
+[下载板卡启动包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Board-1.19.0.zip) ·
 [快速开始](#快速开始) ·
-[Windows 使用指南](tools/windows/UserGuide.txt)
+[使用指南](tools/windows/UserGuide.txt)
 
-![EES331 Scope 示波器界面，显示实时波形、采集设置和测量读数](figures/scope/oscilloscope.png)
+![EES331 Scope 界面，显示单次捕获波形、采集参数和测量读数](figures/scope/oscilloscope.png)
 
-*上位机 v1.18.3 真板界面，CH 0 的约 1 kHz 回环波形已通过单次触发捕获。*
+*上位机 v1.18.3 真板截图。CH 0 单次捕获约 1 kHz 回环信号。*
 
-## 用 Scope 做什么
+## 看波形，边采边测
 
-| 场景 | 操作 |
+- **快速设置采集。** 用「自动设置」根据信号调整时基、垂直刻度和触发条件，也可以手动设定。Auto 和 Normal 用于连续观察，Single 等待一次触发并冻结波形。
+- **同时看时域和频域。** ARM 从同一采集窗口计算频率、峰峰值、均值、交流 RMS 和 FFT。搭配 v1.19.0 固件，打开「频谱」即可接收板端完整频谱，同时继续预览波形。停止或单次捕获后，可查看板上最近保留帧的频谱。
+- **回看与导出。** 用游标测时间差，在会话历史里浏览最近 **500 帧**，或打开保存的 `.bin` 抓包。支持保存采样 CSV 和波形截图。
+
+## 捕获并定位偶发事件
+
+设置触发边沿、电平和记录深度，然后武装一次触发记录。触发后，上位机先显示整段记录的最小值与最大值包络。拖动选区可回读该段原始样点，两个视图都以触发点为 **Δt = 0**。可单独导出选区，也可连续武装来捕获下一次事件。
+
+![深记录界面，上方是整段包络，下方是选区内的原始样点](figures/scope/trigger-record.png)
+
+*模拟触发记录。上方阴影标出正在查看的选区。*
+
+## 采集能力
+
+| 项目 | 规格与条件 |
 | --- | --- |
-| **观察实时波形** | 一键设置时基、垂直刻度和边沿触发，也支持手动调节、Auto／Normal 连续预览和 Single 单次捕获。 |
-| **测量与分析** | 查看 ARM 随包络回传的频率、峰峰值、平均值、交流 RMS 和采样率。支持游标测时间差，v1.19.0 固件支持 ARM 完整频谱。 |
-| **捕获偶发事件** | 武装一次触发记录，查看触发前后的整段包络，再拖动选区回读原始样点。也可设置连续触发记录。 |
-| **回看与导出** | 沿时间轴浏览当前会话最近 500 帧，或打开保存的 `.bin` 抓包。可导出 CSV、截图或深记录的当前选区。 |
+| 输入 | EES-331 板载 12 位 XADC，通道轮询。真板回环验证使用 AD11（CH 0） |
+| 采样率 | 默认约 **116.4 kSa/s**。单通道快档（`RATE 1 104`）实测约 **349.3 kSa/s** |
+| 深记录 | 最多 **131,072 点**，默认采样率下约 **1.13 秒** |
+| 串口预览 | 115200 baud 下，1024 点原始帧约 **5.6 帧/s**，旧版最小值／最大值包络档（`ENV 1`）约 **22 帧/s** |
+
+板卡没有抗混叠低通。深记录中的相对时间按采样率计算，真板触发在会话中的时刻以主机轮询估算的区间显示。[板卡实测记录](docs/上板记录_v1.md)
+
+## 系统设计
+
+模拟输入经 XADC 数字化，FPGA 负责采样、边沿触发和环形存储。深记录通过独立写入通路持续保存样点，触发冻结后再读取。
+
+| 模块 | 分工 |
+| --- | --- |
+| **FPGA 可编程逻辑** | 处理采样、抽取、缓冲和硬件触发，深记录使用 256 KiB 环形缓冲区 |
+| **ARM Cortex-A9** | 通过 AXI 配置采集，计算同帧测量值和 FFT，经 UART 回传包络、读数、频谱或原始样点 |
+| **RISC-V 软核** | 通过常驻任务分派器参与整段深记录包络和旧版预览包络计算。旧版预览包络由 ARM 校验并在需要时回退 |
+| **Windows 上位机** | 通过 USB-JTAG 与串口控制板卡，显示波形和频谱，提供触发设置、历史回放与导出 |
+
+[![记录仪顶层结构框图，展示 PC、ARM、RISC-V 软核、XADC 和 FPGA 深记录的连接关系](figures/scope/recorder-architecture.png)](figures/scope/recorder-architecture.png)
+
+*点击查看原图。图中 v1.16.0 标注对应绘图时的 core_v23 硬件基线。v1.19.0 沿用该位流，实时 FFT 由新版 ARM 固件计算并按需回传。* [板端频谱协议](docs/协议_v1.md#v1190-板端频谱)
 
 ## 快速开始
 
-### 无板体验
+1. **安装。** 在 Windows 10 1809 或更新版本的 x64 电脑上安装 v1.19.0，从开始菜单打开「EES331 示波器」。[发布附件与 SHA-256](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/tag/v1.19.0)
+2. **无板体验。** 选择「模拟演示」，或选择「回放原始抓包」打开[真板抓包样例](diag/fixtures/live_20261130_104518.bin)。
+3. **连接板卡。** 解压固件 v1.19.0 的板卡启动包，接好 USB-JTAG 和控制台串口。在上位机选择 COM 口与 Vivado 2025.2 的 XSDB。冷启动时勾选「FPGA 未配置时自动下载」，将解压目录设为板卡发布目录。看到「板卡在线」后点「运行」。[完整连接步骤](docs/QUICKSTART.md)
 
-1. [下载安装包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Scope-Setup-1.19.0-x64.exe)（Windows 10 1809+ / Windows 11，x64）。
-2. 从开始菜单打开「EES331 示波器」，选择「模拟演示」。也可以选择「回放原始抓包」，打开仓库里的[真板抓包样例](diag/fixtures/live_20261130_104518.bin)。
-3. 在「示波器」页试用时基、游标和频谱，切到「深记录」页试用触发记录。
+## 工程资料
 
-当前交付版为 **Windows 上位机 v1.19.0**，板卡配套 **固件 v1.19.0（`core_v23`）**。[发布页与校验文件](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/tag/v1.19.0) · [v1.18.3 交付与验收记录](docs/结项_最终交付.md)
-
-<details>
-<summary>从源码运行 Windows 上位机</summary>
-
-安装 Python 3.12 x64 后，在 PowerShell 运行以下命令。
-
-```powershell
-git clone --branch scope-v1 https://github.com/fshanhuan/ARM-RISCV-Scope.git
-cd ARM-RISCV-Scope
-py -3.12 -m pip install PySide6-Essentials==6.8.3 pyqtgraph==0.14.0 pyserial==3.5
-py -3.12 tools/scope_desktop.py --sim
-```
-
-</details>
-
-### 连接板卡
-
-准备 EES-331、USB-JTAG、控制台串口和 Vivado 2025.2 的 XSDB。解压[板卡发布包](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Board-1.19.0.zip)，从上位机选择「USB-JTAG 与串口」、对应的 COM 口和 XSDB 路径。需要冷启动时，勾选「FPGA 未配置时自动下载」并指定解压后的发布目录。板卡在线后点「运行」。[上板步骤](docs/QUICKSTART.md) · [连接说明](tools/windows/UserGuide.txt)
-
-### 构建 v1.19.0 固件
-
-```powershell
-powershell -File scripts/build_fw.ps1 -ProdMin -FwVer 1.19.0 -BitTag core_v23
-```
-
-使用 `core_v23` 位流、配套的 `ps7_init.tcl` 和新生成的 `sw/build/v1/scope_v1.elf` 启动板卡。
-新固件通过 `VER live=1` 声明实时测量能力。上位机默认用 `ENV 2` 接收包络与同帧读数。支持 `VER spec=1` 的固件会在打开「频谱」时回传 ARM 完整频谱。波形继续使用包络。深记录仍可按需读取原始窗口。
-[实时测量协议](docs/协议_v1.md#v1180-实时测量扩展)
-
-## 触发记录
-
-在「深记录」页设置深度、触发边沿和电平，点「触发记录」。界面上方显示整段最小值／最大值包络，拖动选区即可在下方查看对应的原始样点。两个视图以触发点为 `Δt = 0`，可单独导出当前选区。
-
-![EES331 Scope 深记录界面，上方是整段包络，下方是以触发点为零点的原始样点](figures/scope/trigger-record.png)
-
-*模拟触发记录，上方阴影为当前选区。*
-
-## 板卡规格
-
-| 项目 | 实测或配置 |
-| --- | --- |
-| 平台 | EES-331 · Zynq-7020 · 12 位 XADC |
-| 实时采样率 | 默认 **116.4 kSa/s**，单通道快档（`RATE 1 104`）实测 **349.3 kSa/s** |
-| 深记录 | 最多 **131,072 点**，默认采样率下覆盖约 **1.13 秒**。先读整段包络，再按窗回读原始样点 |
-| 波形预览 | 在 115200 baud 下，1024 点原始帧约 **5.6 帧/s**，最小值／最大值包络约 **22 帧/s** |
-
-XADC 输入通道采用轮询，当前验证接线使用 **AD11（CH 0）**。板卡没有抗混叠低通。深记录以样点位置标记触发，真板触发在会话中的时刻以主机轮询估算的区间显示。[真板记录](docs/上板记录_v1.md) · [协议与测量条件](docs/协议_v1.md)
-
-## 工程文档
-
-FPGA 负责采样、触发和深存储。ARM 固件负责板卡控制、测量与数据传输，片上 RISC-V 软核参与包络计算。Qt 上位机根据测量结果调整采集参数，负责显示、回放和导出。
-
-[文档索引](docs/README.md) · [接口规格](SPEC.md) · [位流与构建清单](docs/位流与构建清单.md) · [原 RISC-V SoC 工程](https://github.com/fshanhuan/ARM-RISCV-Scope/tree/main)
+[文档索引](docs/README.md) · [接口规格](SPEC.md) · [通信协议](docs/协议_v1.md) · [位流与构建清单](docs/位流与构建清单.md) · [发版检查单](docs/发版检查单.md) · [变更记录](CHANGELOG.md)
 
 RTL 与固件采用 [Apache-2.0](LICENSE)，上位机与工具采用 [MIT](LICENSES/MIT.txt)，文档采用 [CC BY 4.0](LICENSES/CC-BY-4.0.txt)。位流及第三方组件的许可详见 [NOTICE](NOTICE) 和 [THIRD_PARTY.md](THIRD_PARTY.md)。

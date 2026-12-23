@@ -4,7 +4,7 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 ## Windows 安装版
 
-下载 [EES331 示波器 v1.18.3（Windows x64）](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Scope-Setup-1.18.3-x64.exe)，按向导安装后从开始菜单打开「EES331 示波器」。可以直接试用模拟演示或回放 `.bin` 抓包。连板时解压[板卡启动包 v1.18.0](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.18.3/EES331-Board-1.18.0.zip)，并在连接设置中选择解压目录。[Windows 使用指南](windows/UserGuide.txt) · [交付与验收记录](../docs/结项_最终交付.md)
+下载 [EES331 示波器 v1.19.0（Windows x64）](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Scope-Setup-1.19.0-x64.exe)，按向导安装后从开始菜单打开「EES331 示波器」。可以直接试用模拟演示或回放 `.bin` 抓包。连板时解压[板卡启动包 v1.19.0](https://github.com/fshanhuan/ARM-RISCV-Scope/releases/download/v1.19.0/EES331-Board-1.19.0.zip)，并在连接设置中选择解压目录。[Windows 使用指南](windows/UserGuide.txt) · [v1.18.3 交付与验收记录](../docs/结项_最终交付.md)
 
 重新构建需要 Windows x64、Python 3.12 x64 和 Inno Setup 6.7。使用 PowerShell 7 在仓库根目录运行以下命令。若编译器位于自定义目录，可用 `-InnoCompiler` 提供 `ISCC.exe` 路径。
 

@@ -50,6 +50,8 @@ FLAG_TRIG = 0x02      # bit1 触发帧
 FLAG_OVF = 0x04       # bit2 溢出
 FLAG_PACK12 = 0x08    # bit3 FMT 2：payload 是 12 bit LSB-first 打包
 FLAG_RVZ = 0x10       # bit4 FMT 3：payload 是 RVZ 压缩流（v1 或 v2，看流头版本字节）
+FLAG_SPEC = 0x80
+SPECTRUM_META = struct.Struct("<IHH")
 FLAG_MEAS = 0x40
 PREVIEW_MEASURE = struct.Struct("<4H2IH2B")
 PREVIEW_FIELDS = ("min", "max", "mean_q4", "rms_q4", "fs", "f_mhz",
@@ -594,7 +596,7 @@ def preview_buckets(sample_count):
 
 
 def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None,
-                 encoding="raw", measurement=None):
+                 encoding="raw", measurement=None, spectrum=None):
     """把采样值编成二进制帧（**主机侧**用；板子上的固件是另一份实现）。
 
     values : 可迭代 int（0..4095）。ENV 帧时是交错的 min,max,min,max,...
@@ -635,6 +637,11 @@ def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None
             raise ValueError("preview measurements require an envelope")
         flags |= FLAG_MEAS
         payload += PREVIEW_MEASURE.pack(*(measurement[key] for key in PREVIEW_FIELDS))
+    if spectrum is not None:
+        if flags or encoding != "raw":
+            raise ValueError("spectrum requires a dedicated frame")
+        flags = FLAG_SPEC
+        payload += SPECTRUM_META.pack(spectrum["fs"], spectrum["input_ns"], spectrum["peak_bin"])
     if ns > MAX_NS_HARD:
         raise BadLength("ns=%d 超过上限 %d" % (ns, MAX_NS_HARD))
     body = struct.pack("<B I H B B", ver & 0xFF, seq & 0xFFFFFFFF,
@@ -679,6 +686,9 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     is_rvz = bool(flags & FLAG_RVZ)
     is_ets = bool(flags & FLAG_ETS)
     has_measure = bool(flags & FLAG_MEAS)
+    is_spectrum = bool(flags & FLAG_SPEC)
+    if is_spectrum and (flags != FLAG_SPEC or not 9 <= ns <= 513 or (ns - 1) & (ns - 2)):
+        raise BadLength("invalid spectrum header")
     if has_measure and (not is_env or ns < 2 or ns > 256 or ns % 2):
         raise BadLength("invalid measured envelope header")
     # ---- 协议 §3.5 的三条坏帧禁令（缺一即错，一律抛 FrameError）------------
@@ -701,6 +711,8 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     elif is_pack12:
         # FMT 2 与 FMT 5 的长度规则相同（§3.5 第 1 条：bit5 不新增长度规则）。
         plen = (ns * 12 + 7) // 8
+    elif is_spectrum:
+        plen = ns * 2 + SPECTRUM_META.size
     else:
         plen = ns * 2 + (PREVIEW_MEASURE.size if has_measure else 0)
 
@@ -713,6 +725,17 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     want_crc = crc16_ccitt(view[offset + 2:offset + HDR_LEN + plen])
     if check_crc and got_crc != want_crc:
         raise BadCRC("crc got %04X want %04X" % (got_crc, want_crc))
+
+    if is_spectrum:
+        fs, input_ns, peak_bin = SPECTRUM_META.unpack_from(payload, 2 * ns)
+        fft_n = 2 * (ns - 1)
+        if not fs or not max(16, fft_n // 2 + 1) <= input_ns <= fft_n or peak_bin >= ns:
+            raise BadLength("invalid spectrum sampling metadata")
+        return {
+            "seq": seq, "ch": ch, "flags": flags, "fs": fs, "input_ns": input_ns,
+            "fft_n": fft_n, "peak_bin": peak_bin,
+            "amplitudes_q3": struct.unpack_from("<%dH" % ns, payload),
+        }, total
 
     measurement = None
     if has_measure:
@@ -961,9 +984,12 @@ class StreamDecoder(object):
                     self._note_bad("%s: %s" % (type(exc).__name__, exc))
                     pos += 1
                     continue
-                self.frames += 1
                 self._resync = False
-                events.append({"type": "frame", "frame": frame})
+                if frame["flags"] == FLAG_SPEC:
+                    events.append({"type": "spectrum", "spectrum": frame})
+                else:
+                    self.frames += 1
+                    events.append({"type": "frame", "frame": frame})
                 pos += consumed
                 continue
 

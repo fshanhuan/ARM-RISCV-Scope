@@ -39,6 +39,9 @@ class Device(scope.Transport):
         self.level = 2048
         self.signal = True
         self.live = instrument.fw_version(fw) >= (1, 18)
+        self.spec = instrument.fw_version(fw) >= (1, 19)
+        self.spec_stream = False
+        self.last_measurement = None
         self.pre = 2
         self.samples = []
         self.timeout_trigger = False
@@ -84,7 +87,19 @@ class Device(scope.Transport):
                            fs=self.fs, f_mhz=1000000 if self.signal else 0,
                            input_ns=self.n, engine=engine, measured_fs=1)
         flags = protocol.FLAG_ENV | (protocol.FLAG_TRIG if triggered else 0)
+        self.last_measurement = self.seq, self.ch, measurement
         self.wave(pairs, flags, measurement)
+        if self.spec_stream and self.running:
+            self.preview_spectrum()
+
+    def preview_spectrum(self):
+        seq, ch, measurement = self.last_measurement
+        nfft = 1 << (measurement["input_ns"] - 1).bit_length()
+        amplitudes = [0] * (nfft // 2 + 1)
+        amplitudes[4] = 3200
+        self.buffer.extend(protocol.encode_frame(amplitudes, seq=seq, ch=ch, spectrum={
+            "fs": measurement["fs"], "input_ns": measurement["input_ns"], "peak_bin": 4,
+        }))
 
     def frozen_samples(self):
         """DEEPWIN 的可预测 12 位模式（固件 fn_deepwin 已归一化，帧里就是 0..4095）。"""
@@ -127,7 +142,8 @@ class Device(scope.Transport):
         if cmd == "VER":
             # v1.16.0 固件配 core_v22（ENV_TASK 能力位）；老固件仍报 core_v21。
             bit = "core_v22" if instrument.fw_version(self.fw) >= (1, 16) else "core_v21"
-            self.text(f"# VER fw={self.fw} bit={bit}" + (" live=1" if self.live else ""))
+            self.text(f"# VER fw={self.fw} bit={bit}" + (" live=1" if self.live else "")
+                      + (" spec=1" if self.spec else ""))
         elif cmd == "PLCHK":
             self.text("# PLCHK id=0x53434F50 ok=1")
         elif cmd == "STAT":
@@ -180,7 +196,15 @@ class Device(scope.Transport):
             self.text(f"# DEEPWIN start={start} len={length} n={len(self.frozen)} "
                       f"frames={frames} first_seq={self.deepwin_start_seq}")
         elif cmd in ("MEAS", "FFT"):
-            if cmd == "MEAS":
+            if cmd == "FFT" and args and args[0] == "STREAM":
+                self.spec_stream = bool(args[1])
+                self.text(f"# OK FFT STREAM {args[1]}")
+            elif cmd == "FFT" and args and args[0] == "SNAP":
+                available = self.last_measurement and self.last_measurement[0] == args[1]
+                if available:
+                    self.preview_spectrum()
+                self.text("# OK FFT SNAP " + ("sent" if available else "unavailable"))
+            elif cmd == "MEAS":
                 self.text("# MEAS f=1000 vpp=4095 mean=2048")
             else:
                 self.text("# FFT f=1000 mag=1234")
@@ -218,7 +242,7 @@ class Device(scope.Transport):
             if self.rec["armed"] and not self.rec["done"]:
                 self.rec["armed"], self.rec["warm"] = 0, 0
                 self.frozen = None
-            self.running = False
+            self.running = self.spec_stream = False
             self.text("# OK STOP")
         else:
             if cmd == "NS":
@@ -249,7 +273,7 @@ class Device(scope.Transport):
                 if self.mode in (1, 3) or triggered:
                     self.measured_preview(triggered)
                     if self.mode == 4:
-                        self.running = False
+                        self.running = self.spec_stream = False
             elif self.env:
                 values = [((i * 7) & 0xFFF) << 4 for i in range(self.n)]
                 pairs = []
@@ -687,6 +711,67 @@ class InstrumentTests(unittest.TestCase):
             self.assertEqual(win.frame["seq"], 509)
 
         self.drive(args, scenario)
+
+    def test_spectrum_transport(self):
+        meta = dict(fs=100000, input_ns=233, peak_bin=8)
+        spectrum = protocol.encode_frame([16] * 129, seq=1, ch=0, spectrum=meta)
+        model = scope.ScopeModel()
+        model.feed(protocol.encode_frame([1900] * 16, seq=1))
+        events = []
+        model.feed(spectrum[:13], lambda frame, event: events.append((frame, event)))
+        self.assertEqual(events, [])
+        model.feed(spectrum[13:], lambda frame, event: events.append((frame, event)))
+        self.assertIsNone(events[0][0])
+        self.assertEqual(events[0][1]["spectrum"]["fft_n"], 256)
+        self.assertEqual(events[0][1]["spectrum"]["amplitudes_q3"][8], 16)
+        model.feed(protocol.encode_frame([2200] * 16, seq=2))
+        self.assertEqual(model.frames_ok, 2)
+        self.assertEqual(model.seq_gaps, 0)
+        damaged = spectrum[:-1] + bytes([spectrum[-1] ^ 1])
+        model.feed(damaged)
+        self.assertEqual(model.bad_crc, 1)
+
+    def test_arm_spectrum_stream_and_frozen_frame(self):
+        board = Device(fw="1.19.0")
+
+        def scenario(win):
+            while not win.board_ready:
+                yield
+            self.assertFalse(win.board_env.isEnabled())
+            win.run_button.click()
+            while win.workflow or win.frame is None:
+                yield
+            self.assertTrue(win.frame.get("measurement"))
+            self.assertFalse(any(c[:2] == ("FFT", "STREAM") for c in board.commands))
+            win.fft_button.click()
+            while win.fft_curve.xData is None:
+                yield
+            spec = win.spectrum_frame["spectrum"]
+            self.assertIn(("FFT", "STREAM", 1), board.commands)
+            self.assertEqual(len(win.fft_curve.xData), spec["fft_n"] // 2 + 1)
+            self.assertAlmostEqual(win.fft_curve.yData[4], 400 / 4096)
+            self.assertFalse(win.raw_button.isVisible())
+            self.assertNotIn(("ENV", 0), board.commands)
+            self.assertEqual(win.stream_model.seq_gaps, 0)
+            win.fft_button.click()
+            while board.spec_stream:
+                yield
+            self.assertIn(("FFT", "STREAM", 0), board.commands)
+
+            win.frame_button.click()
+            while not win.single_complete or win.workflow:
+                yield
+            frozen = win.frame
+            self.assertNotIn("spectrum", frozen)
+            win.fft_button.click()
+            while "spectrum" not in frozen or win.workflow:
+                yield
+            self.assertIn(("FFT", "SNAP", frozen["seq"]), board.commands)
+            self.assertEqual(frozen["spectrum"]["seq"], frozen["seq"])
+            self.assertIs(win.frame, frozen)
+            self.assertFalse(win.running)
+
+        self.drive(scope.parse_args([]), scenario, board)
 
     def test_raw_board_envelope_fft_history(self):
         board = Device(fw="1.18.0")

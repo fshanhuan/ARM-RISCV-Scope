@@ -18,18 +18,16 @@
  *   4) **开机标志固定 0x1FFF0、8 字节，不被任何段覆盖**（SPEC H8）。
  *      它不能放 .bss：.bss 是启动时清零的，而开机标志恰恰要跨复位保留。
  *      做法：.sd_buf 段的结束地址**正好**是 0x1FFF0，= 段外 8 字节。
- *      ★★ 因此 .sd_buf **必须是最后一个会分配地址的段**。以后谁要在它后面
- *         加段，就会从 0x1FFF0 开始写，把开机标志踩掉 —— 下面的 ASSERT
- *         会当场把这个错误拦成链接错误，而不是变成"偶发开机异常"。
+ *      低地址 RAM 段以 .sd_buf 结束。独立的频谱快照区从下一 OCM bank
+ *      的 0x20000 开始，不占 SD 缓冲、JTAG 启动脚本或开机标志。
  * ============================================================================= */
 OUTPUT_ARCH(arm)
 ENTRY(_start)
 
 MEMORY
 {
-    /* 低端 OCM。Zynq 低端 OCM 实际 192 KB（0x0..0x2FFFF），
-     * 但 0x2E000 以上不归我们（H7）。 */
-    ocm (rwx) : ORIGIN = 0x00000000, LENGTH = 0x0002E000
+    ocm (rwx) : ORIGIN = 0x00000000, LENGTH = 0x0001FFF0
+    spectrum (rw) : ORIGIN = 0x00020000, LENGTH = 2K
 }
 
 /* 固定地址常量（与 sw/ps/scope_v1.h 的 SCOPE_BOOTREC_ADDR /
@@ -97,6 +95,10 @@ SECTIONS
         _sd_buf_base = .;
     } > ocm
 
+    .spectrum_capture (NOLOAD) : {
+        *(.spectrum_capture)
+    } > spectrum
+
     /DISCARD/ : {
         *(.comment)
         *(.note*)
@@ -116,11 +118,12 @@ _ocm_free_end = _ocm_end;
  * 链接期断言：宁可编译不过，也不要"上板偶发异常"
  * ============================================================================= */
 /* 开机标志（0x1FFF0）必须在所有段之外：SD 缓冲的终点正好是它，
- * 而所有段都在 _sd_buf_base 之下 —— 所以只要下面这条成立，标志就是安全的。 */
+ * 普通固件段位于 _sd_buf_base 之前，频谱快照使用独立内存范围。 */
 ASSERT(_sd_buf_base <= _bootrec_addr, "sections grew into/past the boot flag at 0x1FFF0")
 /* 栈必须真的被分配在 SD 缓冲之下（防止将来调换段顺序） */
 ASSERT(_irq_stack_top <= _sd_buf_base, "irq stack overlaps the SD buffer")
 /* SD 缓冲必须至少 16 KB：不够就说明代码/数据涨得太多，该瘦身了 */
 ASSERT(_sd_buf_size >= _sd_buf_min, "SD buffer below 16 KB: firmware too big for OCM budget")
 /* 所有段必须在 OCM 链接区内（0x0..0x2E000） */
-ASSERT(_sd_buf_base < _ocm_end, "sections exceed the 0x0..0x2E000 OCM link region")
+ASSERT(ORIGIN(spectrum) >= _bootrec_addr + 8, "spectrum overlaps the boot record")
+ASSERT(ORIGIN(spectrum) + LENGTH(spectrum) <= _ocm_end, "spectrum exceeds the OCM link region")

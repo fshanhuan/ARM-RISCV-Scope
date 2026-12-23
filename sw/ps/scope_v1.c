@@ -419,6 +419,16 @@ static u32 g_prod;      /* 0 stopped, 1 free, 2 normal, 3 auto, 4 single */
 static u32 g_last_preview_ms;
 static u32 g_preview_free;    /* Auto mode has temporarily opened the trigger gate. */
 static u32 g_preview_frozen;  /* A complete hardware block is ready to drain. */
+/* Keep the latest measured frame independently of the ADC work buffer.
+ * g_spec_n guards access to this NOLOAD storage until it has been written. */
+#ifdef SCOPE_HOST_TEST
+static u16 g_spec_samples[SCOPE_NS_MAX];
+#else
+static u16 g_spec_samples[SCOPE_NS_MAX] __attribute__((section(".spectrum_capture")));
+#endif
+static u32 g_spec_n, g_spec_fs, g_spec_seq, g_spec_ch;
+static u32 g_spec_stream, g_spec_at;
+#define SPEC_INTERVAL_MS 250U
 
 /* --- 1.4b v2.1：块门控影子（idx38.bit3 = ADC_CTL blk）---------------------
  * 为什么需要两个变量：
@@ -4030,16 +4040,21 @@ static void tx_u32(u32 v)
 }
 
 /* 二进制包头。ns 字段 = payload 的 u16 元素数（包络时 = 对数，见头文件） */
-static void bin_begin(u32 ns_field, u8 flags)
+static void bin_begin_for(u32 ns_field, u8 flags, u32 seq, u32 ch)
 {
     g_crc = SCOPE_CRC_INIT;
     tx_byte((u8)SCOPE_SYNC0);          /* 同步头不进 CRC */
     tx_byte((u8)SCOPE_SYNC1);
     tx_byte_crc((u8)SCOPE_PROTO_VER);
-    tx_u32(g_seq);
+    tx_u32(seq);
     tx_u16((u16)ns_field);
-    tx_byte_crc((u8)(g_ch & 0xFFU));
+    tx_byte_crc((u8)ch);
     tx_byte_crc(flags);
+}
+
+static void bin_begin(u32 ns_field, u8 flags)
+{
+    bin_begin_for(ns_field, flags, g_seq, g_ch);
 }
 
 static void bin_end(void)
@@ -5183,6 +5198,7 @@ static void frame_bin_rvz(u32 n, u8 flags)
 
 static u32 frame_fs_hz(void);
 static u32 isqrt_u64(u64 v);
+static void spectrum_send(void);
 
 #define PREVIEW_AUTO_WAIT_MS 200U
 
@@ -5253,11 +5269,16 @@ static void frame_bin_measured_env(u32 n, u8 flags)
 
     for (i = 0U; i < n; i++) {
         u32 v = g_samp[i];
+        g_spec_samples[i] = (u16)v;
         if (v < mn) { mn = v; }
         if (v > mx) { mx = v; }
         sum += v;
         sum2 += v * v;
     }
+    g_spec_n = n;
+    g_spec_fs = fs;
+    g_spec_seq = g_seq;
+    g_spec_ch = g_ch;
     variance_q8 = ((sum2 * n - (u64)sum * sum) * 256ULL) / ((u64)n * n);
     f_mhz = preview_frequency(n, fs, mn, mx);
     bin_begin(2U * pairs, (u8)(flags | SCOPE_FLAG_ENV | SCOPE_FLAG_MEAS));
@@ -5329,6 +5350,11 @@ static int frame_send(int trig_only)
     if (g_env_on == 2U) {
         g_fmt_eff = 1U;
         frame_bin_measured_env(n, flags);
+        if ((g_prod != 0U) && (g_spec_stream != 0U) &&
+            ((g_prod == 4U) || (elapsed_ms(g_spec_at) >= SPEC_INTERVAL_MS))) {
+            g_spec_at = g_ms;
+            spectrum_send();
+        }
     } else if (g_env_on == 1U) {
         /* 包络帧只有 LE16 一种宽度（协议 §3.2）：FMT 2/3/5 在 ENV 1 下一律按 FMT 1
          * 的二进制包络发（不是 CSV），**g_fmt_eff 记 1** —— STAT 的 fmt= 会把这次
@@ -6194,7 +6220,7 @@ static const struct cmd CMDS[] = {
      * 解析、离线判据都在数），而"要不要等触发"本来就是 CAP 的一个开关。 */
     { "CAP",  -1, "capture one frame ([t] = FMT4 wait real trigger)", fn_cap },
     { "MEAS",  0, "measure min/max/vpp/mean of one frame",    fn_meas },
-    { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
+    { "FFT",  -1, "[128|256|512|1024] | STREAM 0/1 | SNAP seq", fn_fft },
     { "PRE",   1, "<0..127> frames; 0 = wait trigger, one frame", fn_pre  },
     /* ★ v1.15.0：第 22/23 条 —— 深存储拆成"武装/冻结"与"按窗回读"两步。
      * 为什么不是把 `CAP` 扩参：`CAP` 的语义是"取一帧（或一段）然后**发出去**"，
@@ -6272,7 +6298,7 @@ static int fn_ver(int argc, char **argv)
     uart_puts(SCOPE_BIT_TAG);
     uart_puts(" xdc=");
     uart_puts(SCOPE_XDC_VER);
-    uart_puts(" live=1");
+    uart_puts(" live=1 spec=1");
     uart_nl();
     return 0;
 }
@@ -8621,6 +8647,7 @@ static int fn_prod(int argc, char **argv)
     int is_stop = str_eq(argv[0], "STOP");
 
     if (is_stop != 0) {
+        g_spec_stream = 0U;
         if (g_preview_free != 0U) {
             g_preview_free = 0U;
             trig_flush();
@@ -8682,6 +8709,7 @@ static int fn_prod(int argc, char **argv)
         trig_flush();
     }
     g_prod = v;
+    if (v == 0U) { g_spec_stream = 0U; }
     g_last_preview_ms = g_ms;
     g_run  = (v != 0U) ? 1U : 0U;
     g_last_frame_ms = g_ms;
@@ -9611,6 +9639,48 @@ static void fft_prepare(u32 n)
 }
 #endif /* SCOPE_NO_BODE */
 
+/* Single-sided peak amplitude in Q3 ADC codes. Apply a periodic Hann
+ * to the observed samples and zero-pad to the next power of two. */
+static void spectrum_send(void)
+{
+    u32 i, nfft = 16U, sum = 0U, window_sum = 0U, peak = 0U;
+    s32 mean_q8;
+    u32 max_amp = 0U;
+
+    while (nfft < g_spec_n) { nfft <<= 1; }
+    for (i = 0U; i < g_spec_n; i++) { sum += g_spec_samples[i]; }
+    mean_q8 = (s32)((sum * 256U + g_spec_n / 2U) / g_spec_n);
+    for (i = 0U; i < g_spec_n; i++) {
+        s32 w = fft_hann_q15(i, g_spec_n);
+        s32 x = (s32)g_spec_samples[i] * 256 - mean_q8;
+
+        g_fft_re[i] = (s32)(((s64)x * w) >> 15);
+        g_fft_im[i] = 0;
+        window_sum += (u32)w;
+    }
+    for (; i < nfft; i++) {
+        g_fft_re[i] = 0;
+        g_fft_im[i] = 0;
+    }
+    fft_run(g_fft_re, g_fft_im, nfft);
+
+    bin_begin_for(nfft / 2U + 1U, SCOPE_FLAG_SPEC, g_spec_seq, g_spec_ch);
+    for (i = 0U; i <= nfft / 2U; i++) {
+        u32 scale = ((i == 0U) || (i == nfft / 2U)) ? 1024U : 2048U;
+        u32 amp = (u32)(((u64)isqrt_u64(fft_pow2(i)) * scale + window_sum / 2U) / window_sum);
+
+        if ((i != 0U) && (amp > max_amp)) {
+            max_amp = amp;
+            peak = i;
+        }
+        tx_u16((u16)(amp > 0xFFFFU ? 0xFFFFU : amp));
+    }
+    tx_u32(g_spec_fs);
+    tx_u16((u16)g_spec_n);
+    tx_u16((u16)peak);
+    bin_end();
+}
+
 static int fn_fft(int argc, char **argv)
 {
     u32 n, nc, k, bin, mag, mag_old, dc, thd, fs_hz, f_hz;
@@ -9618,6 +9688,38 @@ static int fn_fft(int argc, char **argv)
     u64 best, sum2;
     u64 t0 = 0ULL;
     int have_f, have_fp;
+
+    if ((argc >= 2) && str_eq(argv[1], "STREAM")) {
+        u32 enabled;
+        if ((argc != 3) || (parse_u32(argv[2], &enabled) != 0) || (enabled > 1U)) {
+            err_reply(ERR_BAD_ARG, "usage: FFT STREAM 0|1");
+            return ERR_BAD_ARG;
+        }
+        g_spec_stream = enabled;
+        g_spec_at = g_ms - SPEC_INTERVAL_MS;
+        ok_begin();
+        uart_puts("FFT STREAM ");
+        uart_put_u32(enabled);
+        uart_nl();
+        return 0;
+    }
+    if ((argc >= 2) && str_eq(argv[1], "SNAP")) {
+        u32 seq;
+        if ((argc != 3) || (parse_u32(argv[2], &seq) != 0)) {
+            err_reply(ERR_BAD_ARG, "usage: FFT SNAP seq");
+            return ERR_BAD_ARG;
+        }
+        if ((g_spec_n != 0U) && (g_spec_seq == seq)) {
+            spectrum_send();
+            ok_begin();
+            uart_puts("FFT SNAP sent");
+        } else {
+            ok_begin();
+            uart_puts("FFT SNAP unavailable");
+        }
+        uart_nl();
+        return 0;
+    }
 
     /* ---- 1. 点数：缺省 = 当前 ns 向上取到允许集；显式参数必须在集合里 ---- */
     if (g_ns <= SCOPE_FFT_MIN)      { n = SCOPE_FFT_MIN; }        /* 128 */
@@ -11138,6 +11240,8 @@ static void state_defaults(void)
     g_trg_edge = TRIG_MODE_RISING;
     g_run    = 1U;
     g_env_on = 0U;
+    g_spec_n = 0U;
+    g_spec_stream = 0U;
     /* v1.16.0：预览包络的软核结论回到初始 none（"还没发过 ENV 帧"）。 */
     g_envrv_state = (u8)ENVRV_NONE;
     g_env_req     = 0U;
@@ -11308,6 +11412,7 @@ static void measured_preview_poll(void)
     g_last_preview_ms = g_ms;
     if ((mode == 4U) && (g_seq != seq)) {
         g_prod = 0U;
+        g_spec_stream = 0U;
         g_run = 0U;
         blk_off();
         mmio_wr(IDX_GCTL, GCTL_STOP);
@@ -16408,6 +16513,24 @@ int main(void)
                       (g_tx_bytes == 497U)
                       && ((u8)g_out[meta - 2U] == 0xFFU) && ((u8)g_out[meta - 1U] == 0x0FU)
                       && ((u8)g_out[meta + 16U] == 233U));
+    }
+
+    {
+        u32 i, bin = 5U, peak_q3, offset;
+        u32 seq = g_seq;
+        for (i = 0U; i < 256U; i++) {
+            g_samp[i] = (u16)(2600 + (700 * fft_cos_q15((i * bin * 4U) % FFT_FULL_IDX)) / 32767);
+        }
+        host_out_reset();
+        frame_bin_measured_env(256U, 0U);
+        host_out_reset();
+        spectrum_send();
+        offset = 11U + 2U * bin;
+        peak_q3 = (u32)(u8)g_out[offset] | ((u32)(u8)g_out[offset + 1U] << 8);
+        bad += hcheck("board spectrum sends original seq and normalized single-sided peak",
+                      (g_tx_bytes == 279U) && ((u8)g_out[10] == SCOPE_FLAG_SPEC)
+                      && ((u8)g_out[3] == (u8)seq) && ((u8)g_out[275] == bin)
+                      && (peak_q3 >= 5550U) && (peak_q3 <= 5650U) && (g_seq == seq));
     }
 
     printf("== %s (%d failure(s)) ==\n", (bad == 0) ? "PASS" : "FAIL", bad);

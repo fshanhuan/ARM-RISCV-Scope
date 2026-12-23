@@ -16,7 +16,7 @@ APP_NAME = "EES331 示波器"
 # 从上位机 v1.17.0 起独立编号，板端能力仍依据固件实际回复判断。
 # 安装包文件名（scripts\build_scope_installer.ps1 -> EES331-Scope-Setup-<APP_VERSION>-x64.exe）
 # 和 app.setApplicationVersion() 都从这里读，别在别处再写一份版本串。
-APP_VERSION = "1.18.3"
+APP_VERSION = "1.19.0"
 ICON = Path(__file__).with_name("windows") / "ees331.ico"
 
 

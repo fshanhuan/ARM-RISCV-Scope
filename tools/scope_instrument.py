@@ -521,6 +521,10 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.version = {}
             self.board_ready = sim
             self.live_measurements = False
+            self.board_spectrum = False
+            self.spectrum_stream = False
+            self.spectrum_snapshot = None
+            self.spectrum_frame = None
             self.single_armed = False
             self.single_complete = False
             self.trigger_activity = None
@@ -1157,7 +1161,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 widget.setEnabled(settings_enabled)
             self.frame_button.setEnabled(settings_enabled and (sim or self.live_measurements))
             self.raw_button.setEnabled(settings_enabled and not self.review)
-            self.board_env.setEnabled(settings_enabled and controllable and not self.review)
+            self.board_env.setEnabled(settings_enabled and controllable and not self.review
+                                      and not self.board_spectrum)
             self.env_preview.setEnabled(not (self.frame and self.frame.get("is_env")))
             self.deep_continuous.setEnabled(can_control)
             self.cancel_button.setEnabled(self.record_armed)
@@ -1342,8 +1347,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if self.workflow is not None:
                 return
             self.workflow = workflow
-            self.action = title
-            self.notice.setText(title)
+            self.action = title or "板端频谱"
+            if title:
+                self.notice.setText(title)
             self.advance()
 
         def advance(self):
@@ -1407,6 +1413,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             yield ver
             self.version = ver.result
             self.live_measurements = self.version.get("live") == 1
+            self.board_spectrum = self.live_measurements and self.version.get("spec") == 1
+            if self.board_spectrum:
+                self.board_env.setToolTip("板端回传包络和测量。打开频谱时也回传 ARM 计算的频谱。")
             version = fw_version(self.version.get("fw"))
             # 老固件（fw<1.15，没有 REC/DEEPWIN）直接走老 PRE+CAP 流程；连接时就判定，
             # 免得用户点「触发记录」才看到 404/501。
@@ -1509,6 +1518,9 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             self.update_controls()
 
         def handle_event(self, frame, event):
+            if event["type"] == "spectrum":
+                self.accept_spectrum(event["spectrum"])
+                return
             if self.pending is not None and not isinstance(self.pending, Delay):
                 if event.get("kind") == "err" and not self.pending.complete:
                     message = event.get("msg", "")
@@ -1557,6 +1569,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                         self.trigger_activity = "triggered" if frame.get("is_trigger") else "free"
                         if self.single_armed and frame.get("is_trigger"):
                             self.running = self.single_armed = False
+                            self.spectrum_stream = False
                             self.single_complete = True
                             self.notice.setText("单次捕获完成 · 波形与测量值已冻结")
                             self.update_controls()
@@ -1575,7 +1588,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                     self.input_ns = None
             # Recorded board replies cannot control the local file player.
             if controllable and event.get("cmd") == "STOP":
-                self.running = False
+                self.running = self.spectrum_stream = False
             elif controllable and event.get("cmd") == "PROD":
                 self.running = event["values"][:1] in (["1"], ["2"], ["3"], ["4"])
                 self.trigger_activity = None
@@ -1653,6 +1666,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 self.update_controls()
             if self.redraw:
                 self.draw_scope()
+            if not self.closing and self.workflow is None:
+                self.sync_spectrum_request()
             if self.closing and self.workflow is None:
                 self.close()
 
@@ -2207,7 +2222,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                                       f"      Δ幅度  {delta}")
 
         def resume_raw(self):
-            if self.review or self.workflow or self.single_armed or not controllable:
+            if self.board_spectrum or self.review or self.workflow or self.single_armed or not controllable:
                 return
             self.set_env_preview(False)
             if self.trigger_mode.currentData() == AUTO_MODE:
@@ -2221,9 +2236,71 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             if not enabled:
                 self.raw_button.hide()
             if enabled:
+                self.spectrum_snapshot = None
                 self.draw_fft()
 
+        def sync_spectrum_request(self):
+            if not (controllable and self.board_ready and self.board_spectrum):
+                return
+            visible = self.fft_button.isChecked() and self.pages.currentIndex() == 0 and not self.review
+            stream = visible and self.running and not self.single_armed and self.board_env.isChecked()
+            if stream != self.spectrum_stream:
+                self.spectrum_stream = stream
+                self.start(self.spectrum_workflow(("FFT", "STREAM", int(stream))), None)
+            elif visible and not self.running and self.frame and self.frame.get("measurement"):
+                key = self.frame["seq"], self.frame["ch"]
+                if not self.frame.get("spectrum") and self.spectrum_snapshot != key:
+                    self.spectrum_snapshot = key
+                    self.start(self.spectrum_workflow(("FFT", "SNAP", key[0])), None)
+
+        def spectrum_workflow(self, words):
+            command = Command(words)
+            yield command
+            if words[1] == "SNAP" and self.fft_button.isChecked():
+                self.draw_fft()
+
+        def accept_spectrum(self, spectrum):
+            for frame, *_ in reversed(self.history):
+                if (frame["seq"], frame["ch"]) != (spectrum["seq"], spectrum["ch"]):
+                    continue
+                measurement = frame.get("measurement")
+                if (measurement and measurement["input_ns"] == spectrum["input_ns"]
+                        and measurement["fs"] == spectrum["fs"]):
+                    frame["spectrum"] = spectrum
+                    self.spectrum_frame = frame
+                    if self.fft_button.isChecked():
+                        self.draw_fft()
+                break
+
         def draw_fft(self):
+            frame = self.frame
+            if self.board_spectrum or (frame and frame.get("spectrum")):
+                self.raw_button.hide()
+                measured_frame = frame
+                spectrum = frame.get("spectrum") if frame else None
+                if (not spectrum and self.running and not self.review and frame
+                        and self.spectrum_frame and self.spectrum_frame["ch"] == frame["ch"]
+                        and self.spectrum_frame["input_ns"] == frame.get("input_ns")):
+                    measured_frame = self.spectrum_frame
+                    spectrum = measured_frame["spectrum"]
+                if not spectrum:
+                    self.fft_curve.setData([], [])
+                    waiting = (self.running or not frame or
+                               self.spectrum_snapshot != (frame["seq"], frame["ch"])) and not self.review
+                    self.spectrum.setTitle("等待板端频谱" if waiting else "此帧没有板端频谱", color="#596e81", size="10pt")
+                    return
+                spacing = spectrum["fs"] / spectrum["fft_n"]
+                amps = np.asarray(spectrum["amplitudes_q3"], dtype=float) / 8
+                gain, _, unit = self.active_units(measured_frame["ch"])
+                self.set_amplitude_label(self.spectrum, unit)
+                peak = spectrum["peak_bin"]
+                detail = ("主峰频点 " + scope.fmt_si(peak * spacing)) if peak else "无交流分量"
+                label = f"板端 FFT · 帧 {spectrum['seq']} · {detail} · 频点间距 {scope.fmt_si(spacing)}"
+                self.spectrum.setTitle(label, color="#34485a", size="10pt")
+                self.spectrum.setToolTip("ARM 对该帧完整样点去均值、加 Hann 窗并计算单边峰值幅度。标题显示频谱来源帧序号。")
+                self.fft_curve.setData(np.arange(len(amps)) * spacing, amps * gain)
+                return
+
             self.raw_button.setVisible(bool(controllable and not self.review and self.frame
                                             and self.frame.get("is_env")))
             if self.frame is None or self.frame.get("is_env") or len(self.frame["values"]) < 8:
